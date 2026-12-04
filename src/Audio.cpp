@@ -4133,6 +4133,8 @@ void Audio::processLocalFile() {
 // —————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————-
 void Audio::processWebStream() {
     if (m_dataMode != AUDIO_DATA) return; // guard
+    static uint32_t s_pwsPrebufStartMs = 0;
+    static bool     s_pwsWasUnderrun   = false;
     uint16_t readedBytes = 0;
 
     m_pwst.availableBytes = 0; // available from stream
@@ -4142,6 +4144,8 @@ void Audio::processWebStream() {
     // first call, set some values to default  - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
     if (m_f_firstCall) { // runs only ont time per connection, prepare for start
         m_f_firstCall = false;
+        s_pwsPrebufStartMs = 0;
+        s_pwsWasUnderrun   = false;
         m_f_stream = false;
         m_pwst.chunkSize = 0;
         m_metacount = m_metaint;
@@ -4218,9 +4222,31 @@ void Audio::processWebStream() {
     }
 
     // start audio decoding - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
-    if (((InBuff.bufferFilled() > m_pwst.maxFrameSize) || (m_f_allDataReceived)) && !m_f_stream) { // waiting for buffer filled
-        info(*this, Audio::evt_info, "stream ready");
-        m_f_stream = true; // ready to play the audio data
+    if (!m_f_stream) {
+        if (s_pwsPrebufStartMs == 0) s_pwsPrebufStartMs = millis();
+        const size_t   minStart = std::min<size_t>(m_pwst.maxFrameSize + 16384, InBuff.getBufsize() / 2);
+        const size_t   hiTarget = s_pwsWasUnderrun ? 262144 : 131072;
+        const size_t   hiStart  = std::min<size_t>(hiTarget, InBuff.getBufsize() / 2);
+        const uint32_t maxWait  = s_pwsWasUnderrun ? 6500UL : ((m_codec == CODEC_AAC) ? 3500UL : 1200UL);
+        const uint32_t elapsed  = millis() - s_pwsPrebufStartMs;
+        const size_t   filled   = InBuff.bufferFilled();
+        bool ready = m_f_allDataReceived ||
+                     (filled >= hiStart) ||
+                     (filled > minStart && (m_f_tts || (m_codec != CODEC_AAC && m_codec != CODEC_MP3) || elapsed >= maxWait));
+        if (ready) {
+            info(*this, Audio::evt_info, "stream ready ({} bytes in {} ms)", (unsigned)filled, (unsigned)elapsed);
+            m_f_stream = true; // ready to play the audio data
+            s_pwsPrebufStartMs = 0;
+        }
+    } else {
+        s_pwsPrebufStartMs = 0;
+        if (!m_f_allDataReceived && !m_f_eof && !m_f_tts && m_pwst.f_clientIsConnected &&
+            (m_codec == CODEC_AAC || m_codec == CODEC_MP3) && InBuff.bufferFilled() < m_pwst.maxFrameSize) {
+            m_f_stream = false;
+            s_pwsWasUnderrun   = true;
+            s_pwsPrebufStartMs = millis();
+            info(*this, Audio::evt_info, "Buffer underrun -> rebuffering...");
+        }
     }
 
     if (m_f_eof) {
@@ -6013,6 +6039,9 @@ int32_t Audio::audioFileRead(uint16_t timeout_ms) {
     while (true) {
         res = audioFileRead();
         if (res >= 0) break;
+        if (m_dataMode != AUDIO_LOCALFILE && !m_client->connected()) {
+            return -1;
+        }
         if (timeout < millis()) {
             AUDIO_LOG_ERROR("timeout");
             return -1;

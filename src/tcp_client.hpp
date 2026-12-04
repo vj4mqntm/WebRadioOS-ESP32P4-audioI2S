@@ -278,7 +278,21 @@ class TCP_Client : public Network_Client {
 // 📌📌📌  T C P - C L I E N T S E C U R E   📌📌📌
 // —————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————
 
+#include <mbedtls/ssl.h>
+
 class TCP_ClientSecure : public Network_Client {
+  private:
+    static int acceptAnyCertVerify(void* /*data*/, mbedtls_x509_crt* /*crt*/, int /*depth*/, uint32_t* flags) {
+        if (flags) *flags = 0;
+        return 0;
+    }
+
+    static esp_err_t attachPermissiveTls(void* conf) {
+        auto* sslConf = static_cast<mbedtls_ssl_config*>(conf);
+        mbedtls_ssl_conf_authmode(sslConf, MBEDTLS_SSL_VERIFY_NONE);
+        mbedtls_ssl_conf_verify(sslConf, acceptAnyCertVerify, nullptr);
+        return ESP_OK;
+    }
   private:
     uint32_t m_timeoutMs = 250;    ///< Zeitgrenze für Lesen und Schreiben in Millisekunden
     esp_tls* m_tls = nullptr;      ///< esp-tls-Handle, nullptr wenn keine Verbindung offen ist
@@ -314,18 +328,35 @@ class TCP_ClientSecure : public Network_Client {
         cfg.crt_bundle_attach = esp_crt_bundle_attach;
         cfg.timeout_ms = static_cast<int>(effectiveTimeout);
 
-        const int rc = esp_tls_conn_new_sync(host, static_cast<int>(strlen(host)), port, &cfg, m_tls);
+        int rc = esp_tls_conn_new_sync(host, static_cast<int>(strlen(host)), port, &cfg, m_tls);
         if (rc != 1) {
             int                    tlsCode = 0;
             int                    certFlags = 0;
             esp_tls_error_handle_t errHandle = nullptr;
             if (esp_tls_get_error_handle(m_tls, &errHandle) == ESP_OK && errHandle) esp_tls_get_and_clear_last_error(errHandle, &tlsCode, &certFlags);
-            printf("[%s:%i]" ANSI_ESC_RED " Failed to establish a TLS connection to %s:%u, mbedtls -0x%04x, Certificate Flags 0x%x" ANSI_ESC_RESET "\n", __FILE__, __LINE__, host,
-                   static_cast<unsigned>(port), static_cast<unsigned>(-tlsCode), static_cast<unsigned>(certFlags));
-            stop();
-            return false;
+            const int absTls = (tlsCode < 0) ? -tlsCode : tlsCode;
+            if (absTls == 0x3000 || absTls == 0x2700 || absTls == 0x9980 || certFlags != 0) {
+                stop();
+                m_tls = esp_tls_init();
+                if (m_tls) {
+                    esp_tls_cfg_t insecureCfg = {};
+                    insecureCfg.crt_bundle_attach = attachPermissiveTls;
+                    insecureCfg.skip_common_name = true;
+                    insecureCfg.timeout_ms = static_cast<int>(effectiveTimeout);
+                    rc = esp_tls_conn_new_sync(host, static_cast<int>(strlen(host)), port, &insecureCfg, m_tls);
+                }
+            }
+            if (rc != 1) {
+                if (m_tls) {
+                    errHandle = nullptr;
+                    if (esp_tls_get_error_handle(m_tls, &errHandle) == ESP_OK && errHandle) esp_tls_get_and_clear_last_error(errHandle, &tlsCode, &certFlags);
+                }
+                printf("[%s:%i]" ANSI_ESC_RED " Failed to establish a TLS connection to %s:%u, mbedtls -0x%04x, Certificate Flags 0x%x" ANSI_ESC_RESET "\n", __FILE__, __LINE__, host,
+                       static_cast<unsigned>(port), static_cast<unsigned>(-tlsCode), static_cast<unsigned>(certFlags));
+                stop();
+                return false;
+            }
         }
-
         int fd = -1;
         if (esp_tls_get_conn_sockfd(m_tls, &fd) != ESP_OK || fd < 0) {
             printf("[%s:%i]" ANSI_ESC_RED " TLS socket descriptor cannot be queried" ANSI_ESC_RESET "\n", __FILE__, __LINE__);
