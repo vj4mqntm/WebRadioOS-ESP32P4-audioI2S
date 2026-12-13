@@ -4,7 +4,7 @@
 
     Created on: 28.10.2018                                                                                                  */
 char audioI2SVers[] = "\
-    Version 4.0.1q                                                                                                                         ";
+    Version 4.0.1q-p4                                                                                                                         ";
 /*  Updated on: Dec 11, 2026
 
     Author: Wolle (schreibfaul1)
@@ -4154,6 +4154,8 @@ void Audio::processLocalFile() {
 // —————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————-
 void Audio::processWebStream() {
     if (m_dataMode != AUDIO_DATA) return; // guard
+    static uint32_t s_pwsPrebufStartMs = 0;
+    static bool     s_pwsWasUnderrun   = false;
     uint16_t readedBytes = 0;
 
     m_pwst.availableBytes = 0; // available from stream
@@ -4163,6 +4165,8 @@ void Audio::processWebStream() {
     // first call, set some values to default  - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
     if (m_f_firstCall) { // runs only ont time per connection, prepare for start
         m_f_firstCall = false;
+        s_pwsPrebufStartMs = 0;
+        s_pwsWasUnderrun   = false;
         m_f_stream = false;
         m_pwst.chunkSize = 0;
         m_metacount = m_metaint;
@@ -4239,9 +4243,31 @@ void Audio::processWebStream() {
     }
 
     // start audio decoding - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
-    if (((InBuff.bufferFilled() > m_pwst.maxFrameSize) || (m_f_allDataReceived)) && !m_f_stream) { // waiting for buffer filled
-        info(*this, Audio::evt_info, "stream ready");
-        m_f_stream = true; // ready to play the audio data
+    if (!m_f_stream) {
+        if (s_pwsPrebufStartMs == 0) s_pwsPrebufStartMs = millis();
+        const size_t   minStart = std::min<size_t>(m_pwst.maxFrameSize + 16384, InBuff.getBufsize() / 2);
+        const size_t   hiTarget = s_pwsWasUnderrun ? 262144 : 131072;
+        const size_t   hiStart  = std::min<size_t>(hiTarget, InBuff.getBufsize() / 2);
+        const uint32_t maxWait  = s_pwsWasUnderrun ? 6500UL : ((m_codec == CODEC_AAC) ? 3500UL : 1200UL);
+        const uint32_t elapsed  = millis() - s_pwsPrebufStartMs;
+        const size_t   filled   = InBuff.bufferFilled();
+        bool ready = m_f_allDataReceived ||
+                     (filled >= hiStart) ||
+                     (filled > minStart && (m_f_tts || (m_codec != CODEC_AAC && m_codec != CODEC_MP3) || elapsed >= maxWait));
+        if (ready) {
+            info(*this, Audio::evt_info, "stream ready ({} bytes in {} ms)", (unsigned)filled, (unsigned)elapsed);
+            m_f_stream = true; // ready to play the audio data
+            s_pwsPrebufStartMs = 0;
+        }
+    } else {
+        s_pwsPrebufStartMs = 0;
+        if (!m_f_allDataReceived && !m_f_eof && !m_f_tts && m_pwst.f_clientIsConnected &&
+            (m_codec == CODEC_AAC || m_codec == CODEC_MP3) && InBuff.bufferFilled() < m_pwst.maxFrameSize) {
+            m_f_stream = false;
+            s_pwsWasUnderrun   = true;
+            s_pwsPrebufStartMs = millis();
+            info(*this, Audio::evt_info, "Buffer underrun -> rebuffering...");
+        }
     }
 
     if (m_f_eof) {
@@ -5794,7 +5820,11 @@ bool Audio::i2s_config() {
     m_i2s_std_cfg.gpio_cfg.invert_flags.bclk_inv = false;
     m_i2s_std_cfg.gpio_cfg.invert_flags.ws_inv = false;
     m_i2s_std_cfg.clk_cfg.sample_rate_hz = m_i2s_items.sampleRate;
+#if defined(SOC_I2S_SUPPORTS_APLL) && SOC_I2S_SUPPORTS_APLL
+    m_i2s_std_cfg.clk_cfg.clk_src = I2S_CLK_SRC_APLL;
+#else
     m_i2s_std_cfg.clk_cfg.clk_src = I2S_CLK_SRC_DEFAULT;
+#endif
     m_i2s_std_cfg.clk_cfg.mclk_multiple = I2S_MCLK_MULTIPLE_256;
     result = i2s_channel_init_std_mode(m_i2s_tx_handle, &m_i2s_std_cfg);
     if (result != ESP_OK) {
@@ -6028,6 +6058,9 @@ int32_t Audio::audioFileRead(uint16_t timeout_ms) {
     while (true) {
         res = audioFileRead();
         if (res >= 0) break;
+        if (m_dataMode != AUDIO_LOCALFILE && !m_client->connected()) {
+            return -1;
+        }
         if (timeout < millis()) {
             AUDIO_LOG_ERROR("timeout");
             return -1;
@@ -6775,33 +6808,32 @@ void Audio::calculateSpectrum(int32_t* buff, size_t len) {
 
 // —————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————
 void Audio::Gain(int32_t* buff, size_t len) {
-    /* important: these multiplications must all be signed ints, or the result will be invalid */
-    int32_t* s32;
-    for (int i = 0; i < len / 2; i++) {
-        s32 = buff + (i * 2);
-        s32[LEFTCHANNEL] *= m_audio_items.limiter[LEFTCHANNEL];
-        s32[RIGHTCHANNEL] *= m_audio_items.limiter[RIGHTCHANNEL];
+    const int64_t gL = static_cast<int64_t>(fminf(fmaxf(m_audio_items.limiter[LEFTCHANNEL],  0.0f), 1.0f) * 1073741824.0f);
+    const int64_t gR = static_cast<int64_t>(fminf(fmaxf(m_audio_items.limiter[RIGHTCHANNEL], 0.0f), 1.0f) * 1073741824.0f);
+    for (size_t i = 0; i + 1 < len; i += 2) {
+        buff[i]     = static_cast<int32_t>((static_cast<int64_t>(buff[i])     * gL) >> 30);
+        buff[i + 1] = static_cast<int32_t>((static_cast<int64_t>(buff[i + 1]) * gR) >> 30);
     }
 }
-// —————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————
+// ---------------------------------------------------------------------------------------------------------------------
 void Audio::antiAutoMute(int32_t* buff, size_t len) {
     bool allZero = true;
-    for (size_t i = 0; i < len; i++) {
-        if ((buff[i * 2] != 0) && (buff[i * 2 + 1] != 0)) {
+    for (size_t i = 0; i + 1 < len; i += 2) {
+        if ((buff[i] != 0) || (buff[i + 1] != 0)) {
             allZero = false;
             break;
         }
     }
     if (allZero) {
         AUDIO_LOG_DEBUG("all zero");
-        for (size_t i = 0; i < len; i += 2) {
+        for (size_t i = 0; i + 1 < len; i += 2) {
             int32_t v = ((i >> 1) & 1) ? 256 : -256;
             buff[i] = v;
             buff[i + 1] = v;
         }
     }
 }
-// —————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————
+// ---------------------------------------------------------------------------------------------------------------------
 uint32_t Audio::inBufferFilled() {
     // current audio input buffer fillsize in bytes
     return InBuff.bufferFilled();
@@ -6831,69 +6863,69 @@ void Audio::stereo2mono(int32_t* buff, size_t len) {
 //            ***     D i g i t a l   b i q u a d r a t i c     f i l t e r     ***
 // —————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————
 void Audio::IIR_calculateCoefficients() { // Infinite Impulse Response (IIR) filters
-
     AUDIO_LOG_DEBUG("gain gain_ls_db {}, gain gain_peq_db {}, gain gain_hs_db {}", m_audio_items.gain_ls_db, m_audio_items.gain_peq_db, m_audio_items.gain_hs_db);
-
-    const float FcLS = settings.FREQ_LS_HZ;     // Frequency LowShelf(Hz)
-    const float FcPKEQ = settings.FREQ_PEAK_HZ; // Frequency PeakEQ(Hz)
-    const float FcHS = settings.FREQ_HS_HZ;     // Frequency HighShelf(Hz)
-    const float QS = settings.QUALITY_SLOPE;    // Quality Slope (Shelf)
-
-    float normFreqLS = FcLS / m_i2s_items.sampleRate;    // filter cut off frequency
-    float normFreqPEQ = FcPKEQ / m_i2s_items.sampleRate; // filter center frequency
-    float normFreqHS = FcHS / m_i2s_items.sampleRate;    // filter cut off frequency
-
-    float total_boost_db = fmax(fmax(fmax(0, m_audio_items.gain_ls_db), m_audio_items.gain_peq_db), m_audio_items.gain_hs_db); // dynamic headroom
-    m_audio_items.pre_gain = powf(10.0, -total_boost_db / 20);
-
-    auto dsps_biquad_gen_peakingEQ_f32 = [&](float* c, float f, int8_t g, const float Q) -> void {
-        float A = powf(10.0f, g / 40.0f);
-        float w0 = 2.0f * M_PI * f;
-        float cw = cosf(w0);
-        float sw = sinf(w0);
+    const float FcLS   = settings.FREQ_LS_HZ;
+    const float FcPKEQ = settings.FREQ_PEAK_HZ;
+    const float FcHS   = settings.FREQ_HS_HZ;
+    const float QS     = settings.QUALITY_SLOPE;
+    float normFreqLS  = FcLS   / m_i2s_items.sampleRate;
+    float normFreqPEQ = FcPKEQ / m_i2s_items.sampleRate;
+    float normFreqHS  = FcHS   / m_i2s_items.sampleRate;
+    float maxBoost       = fmaxf(fmaxf(fmaxf(0.0f, m_audio_items.gain_ls_db), m_audio_items.gain_peq_db), m_audio_items.gain_hs_db);
+    float sumBoost       = fmaxf(0.0f, m_audio_items.gain_ls_db) + 0.5f * fmaxf(0.0f, m_audio_items.gain_peq_db) + fmaxf(0.0f, m_audio_items.gain_hs_db);
+    float total_boost_db = maxBoost + ((sumBoost > maxBoost) ? 0.35f * (sumBoost - maxBoost) : 0.0f);
+    m_audio_items.pre_gain = powf(10.0f, -total_boost_db / 20.0f);
+    auto dsps_biquad_gen_peakingEQ_f32 = [&](float* c, float f, float g, const float Q) -> void {
+        float A     = powf(10.0f, g / 40.0f);
+        float w0    = 2.0f * M_PI * f;
+        float cw    = cosf(w0);
+        float sw    = sinf(w0);
         float alpha = sw / (2.0f * Q);
-        float b0 = 1.0f + alpha * A;
-        float b1 = -2.0f * cw;
-        float b2 = 1.0f - alpha * A;
-        float a0 = 1.0f + alpha / A;
-        float a1 = -2.0f * cw;
-        float a2 = 1.0f - alpha / A;
-        c[0] = b0 / a0;
-        c[1] = b1 / a0;
-        c[2] = b2 / a0;
-        c[3] = a1 / a0;
-        c[4] = a2 / a0;
+        float b0    = 1.0f + alpha * A;
+        float b1    = -2.0f * cw;
+        float b2    = 1.0f - alpha * A;
+        float a0    = 1.0f + alpha / A;
+        float a1    = -2.0f * cw;
+        float a2    = 1.0f - alpha / A;
+        c[0] = b0 / a0; c[1] = b1 / a0; c[2] = b2 / a0; c[3] = a1 / a0; c[4] = a2 / a0;
     };
-
-    dsps_biquad_gen_lowShelf_f32(m_audio_items.coeffs[LOWSHELF], normFreqLS, m_audio_items.gain_ls_db, QS);
-    dsps_biquad_gen_peakingEQ_f32(m_audio_items.coeffs[PEAKINGEQ], normFreqPEQ, m_audio_items.gain_peq_db, QS); // my own calc.
-    dsps_biquad_gen_highShelf_f32(m_audio_items.coeffs[HIFGSHELF], normFreqHS, m_audio_items.gain_hs_db, QS);
-
-    AUDIO_LOG_DEBUG("\n([{}, {}, {}], [1.0, {}, {}]), # LOWSHELF\n([{},  {},  {} ], [1.0, {},  {} ]), # PEAKINGEQ\n([{}, {}, {}], [1.0, {}, {}]), # HIGHSHELF\n", m_audio_items.coeffs[0][0],
-                    m_audio_items.coeffs[0][1], m_audio_items.coeffs[0][2], m_audio_items.coeffs[0][3], m_audio_items.coeffs[0][4], m_audio_items.coeffs[1][0], m_audio_items.coeffs[1][1],
-                    m_audio_items.coeffs[1][2], m_audio_items.coeffs[1][3], m_audio_items.coeffs[1][4], m_audio_items.coeffs[2][0], m_audio_items.coeffs[2][1], m_audio_items.coeffs[2][2],
-                    m_audio_items.coeffs[2][3], m_audio_items.coeffs[2][4]);
-    AUDIO_LOG_DEBUG("m_audio_items.pre_gain {}", m_audio_items.pre_gain);
+    dsps_biquad_gen_lowShelf_f32(m_audio_items.coeffs[LOWSHELF],   normFreqLS,  m_audio_items.gain_ls_db,  QS);
+    dsps_biquad_gen_peakingEQ_f32(m_audio_items.coeffs[PEAKINGEQ], normFreqPEQ, m_audio_items.gain_peq_db, QS);
+    dsps_biquad_gen_highShelf_f32(m_audio_items.coeffs[HIFGSHELF], normFreqHS,  m_audio_items.gain_hs_db,  QS);
 }
-// —————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————
+// ---------------------------------------------------------------------------------------------------------------------
 void Audio::IIR_filter(int32_t* buff, size_t len) {
+    if (fabsf(m_audio_items.gain_ls_db) < 0.05f &&
+        fabsf(m_audio_items.gain_peq_db) < 0.05f &&
+        fabsf(m_audio_items.gain_hs_db) < 0.05f) {
+        return;
+    }
+    auto softLimit = [](float x) -> int32_t {
+        constexpr float kKnee = 1932735283.0f;
+        constexpr float kRem  =  214748237.0f;
+        if (x > kKnee) {
+            float u = x - kKnee;
+            x = kKnee + (kRem * u) / (kRem + u);
+        } else if (x < -kKnee) {
+            float u = -x - kKnee;
+            x = -(kKnee + (kRem * u) / (kRem + u));
+        }
+        return static_cast<int32_t>(x);
+    };
     int32_t* s32;
     float    s[2];
-    for (int i = 0; i < len / 2; i++) {
+    for (size_t i = 0; i < len / 2; i++) {
         s32 = buff + (i * 2);
-        s[LEFTCHANNEL] = (float)(s32[LEFTCHANNEL] * m_audio_items.pre_gain);
-        s[RIGHTCHANNEL] = (float)(s32[RIGHTCHANNEL] * m_audio_items.pre_gain);
+        s[LEFTCHANNEL]  = static_cast<float>(s32[LEFTCHANNEL])  * m_audio_items.pre_gain;
+        s[RIGHTCHANNEL] = static_cast<float>(s32[RIGHTCHANNEL]) * m_audio_items.pre_gain;
         dsps_biquad_sf32(s, s, 1, m_audio_items.coeffs[0], m_audio_items.state_biquad[0]);
         dsps_biquad_sf32(s, s, 1, m_audio_items.coeffs[1], m_audio_items.state_biquad[1]);
         dsps_biquad_sf32(s, s, 1, m_audio_items.coeffs[2], m_audio_items.state_biquad[2]);
-        s32[LEFTCHANNEL] = (int32_t)std::clamp(s[LEFTCHANNEL], -2147483648.0f, 2147483647.0f);
-        s32[RIGHTCHANNEL] = (int32_t)std::clamp(s[RIGHTCHANNEL], -2147483648.0f, 2147483647.0f);
+        s32[LEFTCHANNEL]  = softLimit(s[LEFTCHANNEL]);
+        s32[RIGHTCHANNEL] = softLimit(s[RIGHTCHANNEL]);
     }
-    return;
 }
-// —————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————-
-//    AAC - T R A N S P O R T S T R E A M
-// —————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————-
+// ---------------------------------------------------------------------------------------------------------------------
 bool Audio::ts_parsePacket(uint8_t* packet, uint8_t* packetStart, uint8_t* packetLength) {
 
     bool log = false;
