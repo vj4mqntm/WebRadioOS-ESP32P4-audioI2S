@@ -268,16 +268,23 @@ void TCP_ClientSecure::stop() {
 // —————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————
 int TCP_ClientSecure::available() {
 
-    if (!m_tls) return 0;
+    if (!m_tls || m_fatalError) return 0;
 
     auto* ssl = static_cast<mbedtls_ssl_context*>(esp_tls_get_ssl_context(m_tls));
     if (!ssl) return 0;
 
+    const size_t buffered = mbedtls_ssl_get_bytes_avail(ssl);
+    if (buffered > 0) return static_cast<int>(buffered);
+
     unsigned char dummy = 0;
     const int     rc = mbedtls_ssl_read(ssl, &dummy, 0);
     if (rc < 0 && rc != MBEDTLS_ERR_SSL_WANT_READ && rc != MBEDTLS_ERR_SSL_WANT_WRITE && rc != MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY) {
-        if (!m_fatalError) AUDIO_LOG_ERROR("TLS read error, mbedtls -0x{:04x}", -rc);
-        m_fatalError = true;
+        if (rc == MBEDTLS_ERR_NET_RECV_FAILED) {
+            AUDIO_LOG_WARN("TLS transient recv fault (-0x004c), allowing read/watchdog recovery");
+        } else {
+            AUDIO_LOG_ERROR("TLS read error, mbedtls -0x{:04x}", -rc);
+            m_fatalError = true;
+        }
         return 0;
     }
 
