@@ -646,11 +646,9 @@ class Audio {
         ps_ptr<char> txt;
         switch (e) {
             case Audio::evt_image: txt.assignf("APIC found at pos {}", v[0]); break;
-            case Audio::evt_vu: txt.assignf("l: {:03}, r: {:03}, pl: {:03}, pr: {:03}", v[0], v[1], v[2], v[3]); break;
+            case Audio::evt_vu:
             case Audio::evt_spectrum:
-                txt.assignf("0...14: {:03}, {:03}, {:03}, {:03}, {:03}, {:03}, {:03}, {:03}, {:03}, {:03}, {:03}, {:03}, {:03}, {:03}, {:03}", v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8],
-                            v[9], v[10], v[11], v[12], v[13], v[14]);
-                break;
+                break; // Skip unused 43/sec string formatting on Core 0
             default: txt.assign("???"); break;
         }
         return enqueueInfo(instance, e, std::move(txt), 0, 0, std::vector<uint32_t>(v), std::vector<uint32_t>(p));
@@ -699,9 +697,8 @@ class Audio {
         } else
             return;
 
-        int add_len = std::snprintf(nullptr, 0, fmt, std::forward<Args>(args)...);
-        if (add_len > 0) {
-            logStr.appendf(fmt, std::forward<Args>(args)...); // <-- neue appendf()
+        if (fmt && *fmt) {
+            logStr.appendf(fmt, std::forward<Args>(args)...);
         }
         logStr.append(ANSI_ESC_RESET);
 
