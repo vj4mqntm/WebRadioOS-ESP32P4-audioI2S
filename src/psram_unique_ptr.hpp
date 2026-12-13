@@ -837,6 +837,8 @@ class ps_ptr {
         }
         if (!mem) {
             printf("[%s:%i]" ANSI_ESC_RED " OOM: append(len) failed for %zu bytes" ANSI_ESC_RESET "\n", __FILE__, __LINE__, new_len);
+            if (old_data) free(old_data);
+            allocated_size = 0;
             return;
         }
 
@@ -846,6 +848,7 @@ class ps_ptr {
         }
 
         std::memcpy(static_cast<char*>(mem.get()) + old_len, suffix, len);
+        allocated_size = new_len;
         static_cast<char*>(mem.get())[old_len + len] = '\0';
     }
 
@@ -1132,8 +1135,6 @@ class ps_ptr {
         }
 
         memcpy(mem.get(), tmp.c_str(), tmp.size() + 1);
-
-        allocated_size = tmp.size();
     }
 
     // —————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————
@@ -2151,7 +2152,7 @@ class ps_ptr {
         }
 
         // NaN and Infinity are not allowed
-        if (__builtin_isfinite(value)) {
+        if (!__builtin_isfinite(value)) {
             printf("[%s:%i]" ANSI_ESC_RED " toFloat: Non-finite value '%s'" ANSI_ESC_RESET "\n", __FILE__, __LINE__, str);
             return 0.0f;
         }
