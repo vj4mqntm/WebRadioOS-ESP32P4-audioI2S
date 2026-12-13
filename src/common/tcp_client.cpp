@@ -197,6 +197,7 @@ bool TCP_Client::connected() {
     uint8_t   dummy = 0;
     const int rc = lwip_recv(m_fd, &dummy, 1, MSG_DONTWAIT | MSG_PEEK);
     if (rc > 0) return true;
+    if (rc == 0) return false;
 
     switch (errno) {
         case ENOTCONN:
@@ -252,6 +253,10 @@ bool TCP_ClientSecure::connect(const char* host, uint16_t port, uint32_t timeout
     }
     const int flags = lwip_fcntl(fd, F_GETFL, 0);
     lwip_fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    int nodelay = 1;
+    lwip_setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+    struct timeval zeroTv = {0, 0};
+    lwip_setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &zeroTv, sizeof(zeroTv));
 
     AUDIO_LOG_INFO("connected with {}:{}", host, port);
     return true;
@@ -276,22 +281,39 @@ int TCP_ClientSecure::available() {
     const size_t buffered = mbedtls_ssl_get_bytes_avail(ssl);
     if (buffered > 0) return static_cast<int>(buffered);
 
+    int fd = -1;
+    if (esp_tls_get_conn_sockfd(m_tls, &fd) != ESP_OK || fd < 0) return 0;
+
+    int sockAvail = 0;
+    if (lwip_ioctl(fd, FIONREAD, &sockAvail) < 0) return 0;
+    if (sockAvail <= 0) {
+        uint8_t   peek = 0;
+        const int prc  = lwip_recv(fd, &peek, 1, MSG_DONTWAIT | MSG_PEEK);
+        if (prc == 0) {
+            AUDIO_LOG_WARN("TLS peer closed connection (EOF)");
+            m_fatalError = true;
+            return 0;
+        }
+        if (prc < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK) return 0;
+            AUDIO_LOG_WARN("TLS socket closed, errno {}", errno);
+            m_fatalError = true;
+            return 0;
+        }
+    }
+
     unsigned char dummy = 0;
     const int     rc = mbedtls_ssl_read(ssl, &dummy, 0);
     if (rc < 0 && rc != MBEDTLS_ERR_SSL_WANT_READ && rc != MBEDTLS_ERR_SSL_WANT_WRITE && rc != MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY) {
-        if (rc == MBEDTLS_ERR_NET_RECV_FAILED) {
-            AUDIO_LOG_WARN("TLS transient recv fault (-0x004c), allowing read/watchdog recovery");
-        } else {
-            AUDIO_LOG_ERROR("TLS read error, mbedtls -0x{:04x}", -rc);
-            m_fatalError = true;
-        }
+        AUDIO_LOG_ERROR("TLS read error, mbedtls -0x{:04x} (errno {})", -rc, errno);
+        m_fatalError = true;
         return 0;
     }
 
     return static_cast<int>(mbedtls_ssl_get_bytes_avail(ssl));
 }
 
-// —————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————
+// ---------------------------------------------------------------------------------------------------------------------
 int TCP_ClientSecure::read() {
     uint8_t   b = 0;
     const int rc = read(&b, 1);
@@ -301,7 +323,8 @@ int TCP_ClientSecure::read() {
 }
 // —————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————
 int TCP_ClientSecure::read(uint8_t* buf, size_t len) {
-    if (!m_tls || !buf || len == 0) return 0;
+    if (!m_tls || m_fatalError) return m_fatalError ? -1 : 0;
+    if (!buf || len == 0) return 0;
 
     const ssize_t rc = esp_tls_conn_read(m_tls, buf, len);
     if (rc > 0) return static_cast<int>(rc);
