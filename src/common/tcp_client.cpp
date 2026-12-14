@@ -17,7 +17,7 @@ bool TCP_Client::connect(const char* host, uint16_t port, uint32_t timeoutMs) {
 
     stop();
 
-    const uint32_t effectiveTimeout = (timeoutMs > 0) ? timeoutMs : CONNECT_TIMEOUT_MS;
+    const uint32_t effectiveTimeout = (timeoutMs > 0) ? timeoutMs : ((m_timeoutMs > 0) ? m_timeoutMs : CONNECT_TIMEOUT_MS);
 
     char      portStr[PORT_STR_LEN];
     const int written = snprintf(portStr, sizeof(portStr), "%u", static_cast<unsigned>(port));
@@ -185,7 +185,7 @@ bool TCP_Client::applySocketOptions() {
     // Without TCP_NODELAY, the stack aggregates short request headers and delays them by up to 200 ms
     int flag = 1;
     if (lwip_setsockopt(m_fd, IPPROTO_TCP, TCP_NODELAY, &flag, sizeof(flag)) < 0) { //
-        AUDIO_LOG_ERROR("SO_SNDTIMEO failed, errno {}", errno);
+        AUDIO_LOG_ERROR("TCP_NODELAY failed, errno {}", errno);
     }
 
     return true;
@@ -222,7 +222,7 @@ bool TCP_ClientSecure::connect(const char* host, uint16_t port, uint32_t timeout
     }
 
     stop();
-    const uint32_t effectiveTimeout = (timeoutMs > 0) ? timeoutMs : CONNECT_TIMEOUT_MS;
+    const uint32_t effectiveTimeout = (timeoutMs > 0) ? timeoutMs : ((m_timeoutMs > 0) ? m_timeoutMs : CONNECT_TIMEOUT_MS);
 
     m_tls = esp_tls_init();
     if (!m_tls) {
