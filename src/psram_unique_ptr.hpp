@@ -800,6 +800,8 @@ class ps_ptr {
         }
         if (!mem) {
             printf("[%s:%i]" ANSI_ESC_RED " OOM: append() failed for %zu bytes" ANSI_ESC_RESET "\n", __FILE__, __LINE__, new_len);
+            if (old_data) free(old_data);
+            allocated_size = 0;
             return;
         }
 
@@ -2627,7 +2629,7 @@ class ps_ptr {
 
     const T& operator[](std::size_t index) const noexcept {
         if (index >= allocated_size) {
-            printf("[%s:%i]" ANSI_ESC_RED " [%s:%i] ps_ptr[]: Index %zu out of bounds (size = %zu, name = %s)", __FILE__, __LINE__, index, allocated_size, name ? name : "unnamed");
+            printf("[%s:%i]" ANSI_ESC_RED " ps_ptr[]: Index %zu out of bounds (size = %zu, name = %s)\n", __FILE__, __LINE__, index, allocated_size, name ? name : "unnamed");
             return dummy;
         }
         return mem[index];
@@ -3129,7 +3131,7 @@ bool operator>(const ps_ptr<T>& lhs, const ps_ptr<T>& rhs) {
 template <typename T>
     requires std::is_same_v<T, char>
 bool operator>(const ps_ptr<T>& lhs, const char* rhs) {
-    return rhs && (std::strcmp(lhs.get(), rhs) > 0);
+    return lhs.get() && rhs && (std::strcmp(lhs.get(), rhs) > 0);
 }
 
 template <typename T>

@@ -490,7 +490,7 @@ bool Audio::connecttohost(const char* host, const char* user, const char* pwd) {
     m_client->setTimeout(m_f_ssl ? m_timeout_ms_ssl : m_timeout_ms);
 
     info(*this, Audio::evt_info, "connect to: \"{}\" on port {} path \"/{}\"", hwoe.get(), port, path.get());
-    res = m_client->connect(hwoe.get(), port);
+    res = m_client->connect(hwoe.get(), port, m_f_ssl ? m_timeout_ms_ssl : m_timeout_ms);
 
     m_expectedCodec = CODEC_NONE;
     m_expectedPlsFmt = FORMAT_NONE;
@@ -612,7 +612,7 @@ bool Audio::httpPrint(const char* host) {
         }
         if (f_equal) info(*this, Audio::evt_info, "The host has disconnected, reconnecting");
 
-        if (!m_client->connect(hwoe.get(), port)) {
+        if (!m_client->connect(hwoe.get(), port, m_f_ssl ? m_timeout_ms_ssl : m_timeout_ms)) {
             AUDIO_LOG_ERROR("connection lost {}", c_host.c_get());
             stopSong();
             return false;
@@ -729,7 +729,7 @@ bool Audio::httpRange(uint32_t seek, uint32_t length) {
         m_client = &client;
     }
 
-    if (!m_client->connect(hwoe.get(), port)) {
+    if (!m_client->connect(hwoe.get(), port, m_f_ssl ? m_timeout_ms_ssl : m_timeout_ms)) {
         AUDIO_LOG_ERROR("connection lost {}", c_host.c_get());
         stopSong();
         return false;
@@ -4124,8 +4124,8 @@ void Audio::processLocalFile() {
 
     // end of file reached? - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
     if (m_f_eof) {                        // m_f_eof and m_f_ID3v1TagFound will be set in playAudioData()
-        if (SamplesBuff.bufferFilled()) { // something to play before stopSong()
-            playChunk();
+        if (SamplesBuff.bufferFilled()) { // wait for Core 0 audioTask to drain before stopSong()
+            vTaskDelay(1);
             return;
         }
         if(settings.FILE_LOOP_COUNTER){
@@ -4287,8 +4287,8 @@ void Audio::processWebStream() {
     }
 
     if (m_f_eof) {
-        if (SamplesBuff.bufferFilled()) { // something to play before stopSong()
-            playChunk();
+        if (SamplesBuff.bufferFilled()) { // wait for Core 0 audioTask to drain before stopSong()
+            vTaskDelay(1);
             return;
         }
         stopSong();
@@ -4397,8 +4397,8 @@ void Audio::processWebFile() {
             m_f_ID3v1TagFound = false;
             readID3V1Tag();
         }
-        if (SamplesBuff.bufferFilled()) { // something to play before stopSong()
-            playChunk();
+        if (SamplesBuff.bufferFilled()) { // wait for Core 0 audioTask to drain before stopSong()
+            vTaskDelay(1);
             return;
         }
         stopSong();
@@ -4699,11 +4699,15 @@ void Audio::processWebStreamHLS() {
 // —————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————
 void Audio::playAudioData() {
 
-    if (m_f_eof || m_f_lockInBuffer || !m_f_stream) {
+    if (m_f_lockInBuffer || !m_f_running) {
         vTaskDelay(1 / portTICK_PERIOD_MS);
         return;
-    } // guard, stream not ready or eof reached or InBuff is locked or not running
-    if (SamplesBuff.bufferFilled()) { playChunk(); } // guard, play samples first
+    }
+    if (SamplesBuff.bufferFilled() && (m_f_stream || m_f_eof)) { playChunk(); } // drain tail on Core 0 even after EOF
+    if (m_f_eof || !m_f_stream) {
+        vTaskDelay(1 / portTICK_PERIOD_MS);
+        return;
+    }
 
     if (m_validSamples) {
         cacheSamples();
