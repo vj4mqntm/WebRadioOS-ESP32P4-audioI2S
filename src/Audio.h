@@ -397,7 +397,7 @@ class Audio {
 
     std::vector<ps_ptr<char>> m_playlistContent; // m3u8 playlist buffer from responseHeader
     std::vector<ps_ptr<char>> m_playlistURL;     // m3u8 streamURLs buffer
-    std::deque<ps_ptr<char>>  m_linesWithURL;    // extract from m_playlistContent, contains URL and MediaSequenceNumber
+    std::deque<ps_ptr<char>, ps_allocator<ps_ptr<char>>> m_linesWithURL; // extract from m_playlistContent, contains URL and MediaSequenceNumber
     std::vector<ps_ptr<char>> m_linesWithEXTINF; // extract from m_playlistContent, contains length and metadata
     std::vector<ps_ptr<char>> m_syltLines;       // SYLT line table
     std::vector<uint32_t>     m_syltTimeStamp;   // SYLT time table
@@ -503,6 +503,8 @@ class Audio {
     bool     m_f_decode_ready = false;          // if true data for decode are ready
     bool     m_f_eof = false;                   // end of file
     bool     m_f_lockInBuffer = false;          // lock inBuffer for manipulation
+    bool     m_f_stopRequested = false;         // decoding task refused stream, loop() stops it
+    bool     m_f_restartRequested = false;      // decoding task requests reconnect, loop() makes it
     bool     m_f_audioTaskIsDecoding = false;   //
     bool     m_f_acceptRanges = false;          //
     bool     m_f_reset_m3u8Codec = true;        // reset codec for m3u8 stream

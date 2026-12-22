@@ -194,6 +194,8 @@ void Audio::setDefaults() {
     m_f_eof = false;
     m_f_ID3v1TagFound = false;
     m_f_lockInBuffer = false;
+    m_f_stopRequested = false;
+    m_f_restartRequested = false;
     m_f_acceptRanges = false;
     m_f_connectionClose = false;
     m_f_allDataReceived = false;
@@ -3007,6 +3009,8 @@ size_t Audio::process_m3u8_ID3_Header(uint8_t* packet) {
 // —————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————
 uint32_t Audio::stopSong() {
     m_f_lockInBuffer = true; // wait for the decoding to finish, prevent new decoding
+    m_f_stopRequested = false;
+    m_f_restartRequested = false;
 
     uint32_t currTime = getAudioCurrentTime();
     bool     ownMutex = (xTaskGetCurrentTaskHandle() == m_audioTaskHandle); // called from audioTask? yes --> ignore the semaphore
@@ -3314,6 +3318,14 @@ void Audio::playChunk() {
 void Audio::loop() {
 
     get_info();
+    if (m_f_restartRequested) {
+        m_f_restartRequested = false;
+        connecttohost(m_lastHost.get());
+    }
+    if (m_f_stopRequested) {
+        m_f_stopRequested = false;
+        stopSong();
+    }
     if (!m_f_running) return;
 
     if (m_f_firstLoop) {
@@ -4699,7 +4711,7 @@ void Audio::processWebStreamHLS() {
 // —————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————
 void Audio::playAudioData() {
 
-    if (m_f_lockInBuffer || !m_f_running) {
+    if (m_f_lockInBuffer || !m_f_running || m_f_stopRequested || m_f_restartRequested) {
         vTaskDelay(1 / portTICK_PERIOD_MS);
         return;
     }
@@ -5510,12 +5522,14 @@ void Audio::setDecoderItems() {
 
     if (getBitsPerSample() != 8 && getBitsPerSample() != 16 && getBitsPerSample() != 24 && getBitsPerSample() != 32) {
         AUDIO_LOG_ERROR("Bits per sample must be 8, 16, 24 or 32 found {}", getBitsPerSample());
-        stopSong();
+        m_f_stopRequested = true;
+        return;
     }
 
     if (getChannels() != 1 && getChannels() != 2) {
         AUDIO_LOG_ERROR("Num of channels must be 1 or 2, found {}", getChannels());
-        stopSong();
+        m_f_stopRequested = true;
+        return;
     }
     showCodecParams();
 
@@ -5562,7 +5576,7 @@ uint32_t Audio::decodeError(int8_t res, uint8_t* data, int32_t bytesDecoded) {
     if (m_codec == CODEC_MP3) {
         if (res == MP3Decoder::MP3_NEED_RESTART) {
             info(*this, Audio::evt_info, "Network error");
-            connecttohost(m_lastHost.get());
+            m_f_restartRequested = true;
             return 0;
         }
     }
@@ -5572,13 +5586,13 @@ uint32_t Audio::decodeError(int8_t res, uint8_t* data, int32_t bytesDecoded) {
         printf("\n");
         if (res == FlacDecoder::FLAC_STOP) {
             info(*this, Audio::evt_info, "FLAC stopped");
-            stopSong();
+            m_f_stopRequested = true;
             return 0;
         }
     }
 
     if (res == -100) { // all oher decoder
-        stopSong();
+        m_f_stopRequested = true;
         return 0;
     } // serious error, e.g. decoder could not be initialized
 
@@ -5636,6 +5650,12 @@ int Audio::sendBytes(uint8_t* data, size_t len) {
     m_sbyt.bytesLeft = 0;
     m_sbyt.nextSync = 0;
 
+    uint8_t codec = m_codec;
+    if (codec == CODEC_NONE && m_playlistFormat == FORMAT_M3U8) {
+        if (!m_f_m3u8data || !m_f_playing) return 0;
+        codec = (m_m3u8Codec == CODEC_MP3) ? CODEC_MP3 : CODEC_AAC;
+    }
+
     if (!m_f_playing) {
         if (!len) return 0;
         m_sbyt.channels = 2; // assume aac stereo
@@ -5649,7 +5669,6 @@ int Audio::sendBytes(uint8_t* data, size_t len) {
 
     m_sbyt.bytesLeft = len;
 
-    if (m_codec == CODEC_NONE && m_playlistFormat == FORMAT_M3U8) return 0; // can happen when the m3u8 playlist is loaded
     if (!m_f_decode_ready) return 0;                                        // find sync first
 
     //-----------------------------------------------------------------
@@ -5674,7 +5693,7 @@ int Audio::sendBytes(uint8_t* data, size_t len) {
     }
     // status: bytesDecoded > 0 and res >= 0
 
-    switch (m_codec) {
+    switch (codec) {
         case CODEC_WAV: m_validSamples = m_decoder->getOutputSamples(); break;
         case CODEC_MP3: m_validSamples = m_decoder->getOutputSamples(); break;
         case CODEC_AAC:
@@ -5739,6 +5758,10 @@ int Audio::sendBytes(uint8_t* data, size_t len) {
     if (m_sbyt.f_setDecodeParamsOnce && m_validSamples) {
         m_sbyt.f_setDecodeParamsOnce = false;
         setDecoderItems();
+        if (m_f_stopRequested) {
+            m_validSamples = 0;
+            return 0;
+        }
     }
     samples_out = m_validSamples;
 
