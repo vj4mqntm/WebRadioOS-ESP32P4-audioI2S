@@ -4,11 +4,12 @@
  */
 
 #pragma once
-
+#include "common/psram_unique_ptr.h"
 #include "common/audiolib_structs.hpp"
 #include "common/bluetooth.h"
 #include "common/buffers.hpp"
 #include "common/tcp_client.h"
+#include "common/audiolib_wifi.hpp"
 #include "esp_dsp.h"
 #include "esp_idf_version.h"
 #include "esp_log_level.h"
@@ -16,7 +17,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
-#include "psram_unique_ptr.hpp"
+
 #include <atomic>
 #include <cmath>
 #include <driver/i2s_std.h>
@@ -27,7 +28,7 @@
     #include "FS.h" // Arduino Version
     #define HAS_ARDUINO_FS 1
 #else
-    #include "common/fs.hpp"
+    #include "common/audiolib_fs.hpp"
     #define HAS_ARDUINO_FS 0
 #endif
 
@@ -125,6 +126,39 @@ class Audio {
 #endif
 
     void        setConnectionTimeout(uint16_t timeout_ms, uint16_t timeout_ms_ssl);
+
+    // How the library asks a server for a stream. These choices used to be fixed in the code and changed from release to
+    // release; servers differ in what they want, so the application can now say it. Every text may be nullptr.
+    using CertCheck = TCP_ClientSecure::CertCheck; // VERIFY, NONE, LOG
+    enum : uint8_t { HLS_EXTRA_CONN_NEVER = 0, HLS_EXTRA_CONN_OTHER_HOST = 1, HLS_EXTRA_CONN_ALWAYS = 2 }; // RequestPolicy::hlsExtraConnection
+    struct RequestPolicy {
+        const char* userAgent;         // User-Agent of the first request
+        const char* userAgentFollowUp; // of the requests that follow (after a redirect, playlist entries, HLS); nullptr = same as userAgent
+        const char* userAgentRetry;    // tried once when the answer is an HTML page instead of a stream; nullptr = no second try
+        bool        rangeOnFirst;      // send "Range: bytes=0-" with the first request
+        bool        rangeOnFollowUp;   // ... and with the requests that follow
+        const char* extraHeaders;      // complete lines for every request, e.g. "Referer: https://example.org/\r\n"; nullptr = none
+        CertCheck   certCheck;         // how an https server's certificate is checked
+        const char* proxy;             // a proxy for all streams: "http://192.168.1.10:3128" (https through a CONNECT tunnel) or
+                                       // "ssl://192.168.1.10:8787" (a proxy that makes the https connection itself, such as
+                                       // ssl-media-proxy); nullptr = none
+        uint8_t     hlsExtraConnection; // HLS: an extra connection, for the media playlist: 0 never, 1 when it is on another host than the
+                                         // segments, 2 always (a failed request then goes over the other connection)
+    };
+    static constexpr uint16_t    PROXY_PORT = 3128;     // of an http proxy given without a port
+    static constexpr uint16_t    PROXY_PORT_SSL = 8787; // of an ssl proxy given without a port
+    static constexpr const char* UA_BROWSER = "Mozilla/5.0 (X11; Linux x86_64) Chrome/146.0.0.0 Safari/537.36";
+    static constexpr const char* UA_VLC = "VLC/3.0.21 LibVLC/3.0.21 AppleWebKit/537.36 (KHTML, like Gecko)";
+    // The library's own name; setRequestPolicy() adds the version: "ESP32-audioI2S/4.0.1u"
+    static constexpr const char* UA_LIBRARY = "ESP32-audioI2S";
+    // What the library does when nothing is set: its own name (servers that give a browser their web page give a player the
+    // stream, and some servers refuse a name with VLC), the browser once more when the answer is a web page
+    static constexpr RequestPolicy POLICY_CURRENT = {UA_LIBRARY, nullptr, UA_BROWSER, true, true, nullptr, CertCheck::VERIFY, nullptr, HLS_EXTRA_CONN_NEVER};
+    // Release 4.0.0: every request after the first one as VLC, Range only in the first request, certificates not checked
+    static constexpr RequestPolicy POLICY_V4_0_0 = {UA_BROWSER, UA_VLC, nullptr, true, false, nullptr, CertCheck::NONE, nullptr, HLS_EXTRA_CONN_NEVER};
+    // Release 4.0.1: browser User-Agent throughout, VLC only as the second try, Range only in the first request
+    static constexpr RequestPolicy POLICY_V4_0_1 = {UA_BROWSER, nullptr, UA_VLC, true, false, nullptr, CertCheck::NONE, nullptr, HLS_EXTRA_CONN_NEVER};
+    void        setRequestPolicy(const RequestPolicy& policy);
     bool        setAudioPlayTime(uint16_t sec);
     bool        setTimeOffset(int sec);
     bool        setPinout(uint8_t BCLK, uint8_t LRC, uint8_t DOUT, int8_t MCLK = I2S_GPIO_UNUSED);
@@ -181,6 +215,9 @@ class Audio {
     void                      latinToUTF8(ps_ptr<char>& buff, bool UTF8check = true);
     void                      htmlToUTF8(char* str);
     void                      setDefaults(); // free buffers and set defaults
+    void                      appendPolicyHeaders(ps_ptr<char>& rqh, bool followUp);
+    bool                      connectClient(const char* host, uint16_t port);
+    const char*               proxyPrefix(const char* rqh_host);
     int32_t                   audioFileRead();
     int32_t                   audioFileRead(uint16_t timeout_ms);
     int32_t                   audioFileRead(uint8_t* buff, size_t len);
@@ -263,9 +300,11 @@ class Audio {
     //+++ H E L P   F U N C T I O N S +++
     bool                   readMetadata(uint32_t b, uint16_t* readedBytes, bool first = false);
     int32_t                getChunkSize(uint16_t* readedBytes, bool first = false);
+    bool                   inflateGzipBody(ps_ptr<char>& rb, size_t& rbLen, size_t& rbPos, size_t plSize, uint32_t& ctl, ps_ptr<char>& out, size_t& outLen);
     bool                   readID3V1Tag();
     int32_t                newInBuffStart(int32_t resumeFilePos);
-    bool                   streamDetection(uint32_t bytesAvail);
+    bool                   streamDetection(uint32_t bytesAvail, bool serverClosed = false);
+    bool                   oggPageComplete(const uint8_t* data, size_t len);
     uint32_t               m4a_correctResumeFilePos();
     int32_t                ogg_correctResumeFilePos();
     int32_t                flac_correctResumeFilePos();
@@ -364,14 +403,19 @@ class Audio {
         bool         ANTI_AUTOMUTE = false;            // deactivate DAC Zero-Data-Detect-Mechanism, e.g. PCM510xA (after 1025 LRCKs with zero I2S)
         uint8_t      VOL_FADING_SPEED = 10;            // mute, volume fading 1 (fast) ... 100 (slow)
         uint32_t     BUFFER_TRESHOLD_HLS = UINT16_MAX; // Level at which the HLS-TS stream starts and is reloaded
+        uint16_t     OGG_STREAM_START_MS = 2000;       // an Ogg stream that brings less than 64 KB in this time (ms) starts after it
         bool         BT_SOURCE = false;                // activate Bluetooth source (only ESP32_S31)
         ps_ptr<char> BT_DEV_NANE = "";                 // set the name of your BT speaker;
         uint16_t     FILE_LOOP_COUNTER = 0;            // repeats local files n times
     } settings;
 
-    std::atomic<uint32_t> m_dmaFreeDesc = 0;
-
   private:
+    static bool i2s_tx_sent_callback(i2s_chan_handle_t handle, i2s_event_data_t* event, void* user_ctx);
+    std::atomic<uint32_t> m_dmaSentDesc{0};
+    uint32_t              m_dmaSentAtLastWrite = 0;
+    uint32_t              m_dmaSentAtEnable = 0;
+    bool                  m_dmaWritePending = false;
+
 #if HAS_ARDUINO_FS == 1
     File m_audiofile;
 #else
@@ -380,6 +424,8 @@ class Audio {
 
     TCP_Client       client;
     TCP_ClientSecure clientsecure;
+    TCP_Client       m_plClient;       // HLS: connection for the media playlist
+    TCP_ClientSecure m_plClientSecure; // HLS: connection for the media playlist (TLS)
     Network_Client*  m_client = nullptr;
 
     SemaphoreHandle_t mutex_audioTask;
@@ -415,6 +461,16 @@ class Audio {
     ps_ptr<char>             m_lastHost;        // Store the last URL to a webstream
     ps_ptr<char>             m_currentHost;     // can be changed by redirection or playlist
     ps_ptr<char>             m_m3u8_host;
+    ps_ptr<char>             m_plHost;                  // HLS: last request on the playlist connection
+    ps_ptr<char>             m_segHost;                 // HLS: last request on the segment connection
+    bool                     m_f_lastRequestPl = false; // HLS: the last request went over the playlist connection
+    bool                     m_f_hlsOneConnection = false; // HLS: an extra connection failed, one connection for the rest of this stream
+    bool                     m_f_plFirstDone = false;   // HLS: the first media playlist request has been made (it goes over the open connection)
+    bool                     m_f_useOther = false;      // HLS: send the next request over the other connection (failover)
+    bool                     m_f_failoverTried = false; // HLS: a failover was tried for the current request
+    uint8_t                  m_plFailovers = 0;          // HLS: failovers in a row away from the playlist connection
+    uint8_t                  m_segFailovers = 0;         // HLS: ... away from the segment connection
+    bool                     hlsFailover(const char* why);
     ps_ptr<char>             m_speechtxt;   // stores tts text
     ps_ptr<char>             m_streamTitle; // stores the last StreamTitle
     ps_ptr<char>             m_streamURL;   // stores the last StreamURL
@@ -445,6 +501,7 @@ class Audio {
     uint8_t        m_M4A_chConfig = 0;             // set in read_M4A_Header
     uint16_t       m_M4A_sampleRate = 0;           // set in read_M4A_Header
     int16_t        m_validSamples = 0;             //
+    uint32_t       m_decodedSamples = 0;           // counts decoded samples, performAudioTask() decodes short frames in groups
     int16_t        m_curSample = 0;                //
     uint16_t       m_dataMode = 0;                 // Statemaschine
     uint16_t       m_streamTitleHash = 0;          // remember streamtitle, ignore multiple occurence in metadata
@@ -486,6 +543,7 @@ class Audio {
     bool     m_f_first_fft_call = false;        // InitSequence for calculateSpectrum
     bool     m_f_ID3v1TagFound = false;         // ID3v1 tag found
     bool     m_f_chunked = false;               // Station provides chunked transfer
+    bool     m_f_contentGzip = false;           // Content-Encoding: gzip, sent although the request says identity; a playlist is inflated
     bool     m_f_firstmetabyte = false;         // True if first metabyte (counter)
     bool     m_f_playing = false;               // valid mp3 stream recognized
     bool     m_f_tts = false;                   // text to speech
@@ -503,14 +561,27 @@ class Audio {
     bool     m_f_decode_ready = false;          // if true data for decode are ready
     bool     m_f_eof = false;                   // end of file
     bool     m_f_lockInBuffer = false;          // lock inBuffer for manipulation
-    bool     m_f_stopRequested = false;         // decoding task refused stream, loop() stops it
-    bool     m_f_restartRequested = false;      // decoding task requests reconnect, loop() makes it
+    bool     m_f_stopRequested = false;         // the decoding task has refused the stream, loop() stops it
+    bool     m_f_restartRequested = false;      // the decoding task asks for a new connection, loop() makes it
     bool     m_f_audioTaskIsDecoding = false;   //
     bool     m_f_acceptRanges = false;          //
     bool     m_f_reset_m3u8Codec = true;        // reset codec for m3u8 stream
     bool     m_f_connectionClose = false;       // set in parseHeaderLine
     bool     m_f_i2s_channel_enabled = false;   // true if enabled
     bool     m_f_alternative_user_agent = false;
+    struct { // a copy of the application's RequestPolicy (its texts need not outlive the call)
+        ps_ptr<char> userAgent;
+        ps_ptr<char> userAgentFollowUp;
+        ps_ptr<char> userAgentRetry;
+        ps_ptr<char> extraHeaders;
+        bool         rangeOnFirst = false;
+        bool         rangeOnFollowUp = true;
+        ps_ptr<char> proxyHost;     // from proxy
+        uint16_t     proxyPort = PROXY_PORT;
+        bool         proxyDoesTls = false; // the "ssl" kind: asked for https streams too, over a plain connection
+        ps_ptr<char> requestPrefix; // see proxyPrefix()
+        uint8_t      hlsExtraConnection = HLS_EXTRA_CONN_NEVER;
+    } m_policy;
     uint32_t m_audioCurrentTime = 0; // seconds
     uint32_t m_audioDataStart = 0;   // in bytes
     uint32_t m_gain_ramp_timer = 0;  //
@@ -530,7 +601,7 @@ class Audio {
     audiolib::ID3Hdr_t     m_ID3Hdr;
     audiolib::pwsHLS_t     m_pwsHLS;
     audiolib::pplM3u8_t    m_pplM3U8;
-    audiolib::m4aHdr_t     m_m4aHdr;
+    audiolib::m4aHdr_t     m_m4aHdr{};
     audiolib::plCh_t       m_plCh;
     audiolib::caSa_t       m_caSa;
     audiolib::lVar_t       m_lVar;
@@ -562,6 +633,17 @@ class Audio {
         std::deque<audiolib::InfoItem> queue;
         void                           reset() { queue.clear(); }
     } m_info_queue;
+
+    // The newest VU and the newest spectrum reading (under mutex_info). Only the newest one is worth
+    // showing, so the playback task overwrites it here and loop() hands it out once. Nothing is queued,
+    // so readings cannot pile up while loop() waits for the network, and nothing is allocated or
+    // formatted per reading in the playback task.
+    struct meter_reading_t {
+        std::vector<uint32_t> vec1;
+        std::vector<uint32_t> vec2;
+        bool                  fresh = false;
+    } m_meter_vu, m_meter_spectrum;
+    bool deliverMeter(event_t e, meter_reading_t& m);
 
     inline uint8_t sampleToVU(int32_t sample) {
         uint32_t mag;
@@ -645,12 +727,18 @@ class Audio {
     }
     //-------------------------------------------------------------------------------------------------------------------
     static bool info(Audio& instance, event_t e, const std::vector<uint32_t>& v, const std::vector<uint32_t>& p = {}) {
+        if (e == Audio::evt_vu || e == Audio::evt_spectrum) { // not queued: see meter_reading_t
+            std::lock_guard<std::mutex> lock(instance.mutex_info);
+            if (!audio_info_callback) return false;
+            meter_reading_t& m = (e == Audio::evt_vu) ? instance.m_meter_vu : instance.m_meter_spectrum;
+            m.vec1.assign(v.begin(), v.end());
+            m.vec2.assign(p.begin(), p.end());
+            m.fresh = true;
+            return true;
+        }
         ps_ptr<char> txt;
         switch (e) {
             case Audio::evt_image: txt.assignf("APIC found at pos {}", v[0]); break;
-            case Audio::evt_vu:
-            case Audio::evt_spectrum:
-                break; // Skip unused 43/sec string formatting on Core 0
             default: txt.assign("???"); break;
         }
         return enqueueInfo(instance, e, std::move(txt), 0, 0, std::vector<uint32_t>(v), std::vector<uint32_t>(p));
@@ -681,26 +769,30 @@ class Audio {
 #define ANSI_ESC_CYAN    "\033[36m"
 #define ANSI_ESC_WHITE   "\033[37m"
 
+        // check the level first: a message that is not printed must not cost anything (some are in the decoders' per-frame paths)
+        const char* color = nullptr;
+        if (level == 1 && AUDIO_LOG_LEVEL >= 1) {
+            color = ANSI_ESC_RED;
+        } else if (level == 2 && AUDIO_LOG_LEVEL >= 2) {
+            color = ANSI_ESC_YELLOW;
+        } else if (level == 3 && AUDIO_LOG_LEVEL >= 3) {
+            color = ANSI_ESC_GREEN;
+        } else if (level == 4 && AUDIO_LOG_LEVEL >= 4) { // debug
+            color = ANSI_ESC_CYAN;
+        } else if (level == 5 && AUDIO_LOG_LEVEL >= 4) { // verbose
+            color = ANSI_ESC_WHITE;
+        } else
+            return;
+
         ps_ptr<char> logStr = path;
         while (logStr.contains("/")) { logStr.remove_before('/', false); }
         logStr.appendf(":{} {}] ", line, func ? func : "");
         logStr.insert("[", 0);
+        logStr.append(color);
 
-        if (level == 1 && AUDIO_LOG_LEVEL >= 1) {
-            logStr.append(ANSI_ESC_RED);
-        } else if (level == 2 && AUDIO_LOG_LEVEL >= 2) {
-            logStr.append(ANSI_ESC_YELLOW);
-        } else if (level == 3 && AUDIO_LOG_LEVEL >= 3) {
-            logStr.append(ANSI_ESC_GREEN);
-        } else if (level == 4 && AUDIO_LOG_LEVEL >= 4) { // debug
-            logStr.append(ANSI_ESC_CYAN);
-        } else if (level == 5 && AUDIO_LOG_LEVEL >= 4) { // verbose
-            logStr.append(ANSI_ESC_WHITE);
-        } else
-            return;
-
-        if (fmt && *fmt) {
-            logStr.appendf(fmt, std::forward<Args>(args)...);
+        int add_len = std::snprintf(nullptr, 0, fmt, std::forward<Args>(args)...);
+        if (add_len > 0) {
+            logStr.appendf(fmt, std::forward<Args>(args)...); // <-- neue appendf()
         }
         logStr.append(ANSI_ESC_RESET);
 

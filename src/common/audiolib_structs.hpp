@@ -1,5 +1,5 @@
 #pragma once
-#include "psram_unique_ptr.hpp"
+#include "psram_unique_ptr.h"
 
 // this file contains definitions of various structs used in Audio lib
 
@@ -132,6 +132,7 @@ struct lVar_t { // used in loop
     uint8_t  no_host_cnt;
     uint32_t no_host_timer;
     uint8_t  count;
+    uint8_t  pl_errors; // playlists in a row that could not be read
 };
 
 struct hwoe_t { // used in dismantle_host
@@ -212,6 +213,7 @@ struct pwst_t { // used in processWebStream
     bool     f_clientIsConnected;
     uint32_t writeSpace = 0;
     uint16_t readedBytes;
+    uint32_t firstDataTime; // millis() of the first audio byte, 0 = none yet
 };
 
 struct gchs_t { // used in getChunkSize

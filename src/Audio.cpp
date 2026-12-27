@@ -4,8 +4,8 @@
 
     Created on: 28.10.2018                                                                                                  */
 char audioI2SVers[] = "\
-    Version 4.0.1q-p4                                                                                                                         ";
-/*  Updated on: Dec 11, 2026
+    Version 4.0.1v-p4                                                                                                                         ";
+/*  Updated on: Dec 27, 2026
 
     Author: Wolle (schreibfaul1)
     Audio library for ESP32, ESP32-S3 or ESP32-P4
@@ -16,6 +16,15 @@ char audioI2SVers[] = "\
 *****************************************************************************************************************************************************/
 
 #include "Audio.h"
+#if __has_include("rom/miniz.h")
+    #include "rom/miniz.h" // tinfl in the chip's ROM (ESP-IDF 5)
+    #define AUDIO_HAS_TINFL 1
+#elif __has_include("miniz.h")
+    #include "miniz.h" // the same in esp_rom (ESP-IDF 6)
+    #define AUDIO_HAS_TINFL 1
+#else
+    #define AUDIO_HAS_TINFL 0
+#endif
 #include "aac_decoder/aac_decoder.h"
 #include "common/base64.hpp"
 #include "flac_decoder/flac_decoder.h"
@@ -50,10 +59,10 @@ __attribute__((weak)) void audio_process_raw_samples(int32_t* outBuff, int16_t v
     // Default: do nothing. User can provide their own implementation to process audio data.
 }
 //-------------------------------------------------------------------------------------------------------------------
-static bool IRAM_ATTR i2s_tx_sent_callback(i2s_chan_handle_t handle, i2s_event_data_t* event, void* user_ctx) {
+bool IRAM_ATTR Audio::i2s_tx_sent_callback(i2s_chan_handle_t handle, i2s_event_data_t* event, void* user_ctx) {
     Audio* audio = static_cast<Audio*>(user_ctx);
-    audio->m_dmaFreeDesc.fetch_add(1);
-    return false; // keine höhere Task geweckt
+    audio->m_dmaSentDesc.fetch_add(1, std::memory_order_relaxed);
+    return false;
 }
 
 // —————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————
@@ -67,6 +76,8 @@ Audio::Audio(uint8_t i2sPort) : bt_source(this, &Audio::bt_info_callback) {
     m_i2s_items.i2s_num = i2sPort; // i2s port number
 
     i2s_event_callbacks_t cbs = {};
+
+    setRequestPolicy(POLICY_CURRENT);
 }
 // —————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————
 Audio::~Audio() {
@@ -111,9 +122,10 @@ esp_err_t Audio::I2Sstart() {
     zeroI2Sbuff();
     esp_err_t err = ESP_FAIL;
     if (!m_f_i2s_channel_enabled) {
+        m_dmaSentAtEnable = m_dmaSentDesc.load(std::memory_order_relaxed);
         err = i2s_channel_enable(m_i2s_tx_handle);
         if (err == ESP_OK) m_f_i2s_channel_enabled = true;
-        m_dmaFreeDesc = settings.DMA_DESC_NUM;
+        m_dmaWritePending = false;
     }
     return err;
 }
@@ -166,10 +178,22 @@ void Audio::setDefaults() {
 
     client.stop();
     clientsecure.stop();
+    m_plClient.stop();
+    m_plClientSecure.stop();
+    m_plHost.reset();
+    m_segHost.reset();
+    m_f_lastRequestPl = false;
+    m_f_hlsOneConnection = false;
+    m_f_plFirstDone = false;
+    m_f_useOther = false;
+    m_f_failoverTried = false;
+    m_plFailovers = 0;
+    m_segFailovers = 0;
     m_client = static_cast<TCP_Client*>(&client); /* default to *something* so that no NULL deref can happen */
 
     m_f_timeout = false;
     m_f_chunked = false; // Assume not chunked
+    m_f_contentGzip = false;
     m_f_firstmetabyte = false;
     m_f_playing = false;
     m_f_tts = false;
@@ -238,6 +262,90 @@ void Audio::setDefaults() {
 void Audio::setConnectionTimeout(uint16_t timeout_ms, uint16_t timeout_ms_ssl) {
     if (timeout_ms) m_timeout_ms = timeout_ms;
     if (timeout_ms_ssl) m_timeout_ms_ssl = timeout_ms_ssl;
+}
+// —————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————
+void Audio::setRequestPolicy(const RequestPolicy& policy) {
+    // Takes effect with the next connecttohost(). The texts are copied.
+    auto copy = [this](ps_ptr<char>& to, const char* from) {
+        if (from && strcmp(from, UA_LIBRARY) == 0)
+            to.assignf("{}/{}", UA_LIBRARY, getVersion());
+        else if (from && from[0])
+            to.assign(from);
+        else
+            to.reset();
+    };
+    copy(m_policy.userAgent, policy.userAgent ? policy.userAgent : UA_BROWSER);
+    copy(m_policy.userAgentFollowUp, policy.userAgentFollowUp);
+    copy(m_policy.userAgentRetry, policy.userAgentRetry);
+    copy(m_policy.extraHeaders, policy.extraHeaders);
+    if (m_policy.extraHeaders.valid() && !m_policy.extraHeaders.ends_with("\r\n")) m_policy.extraHeaders.append("\r\n");
+    m_policy.rangeOnFirst = policy.rangeOnFirst;
+    m_policy.rangeOnFollowUp = policy.rangeOnFollowUp;
+    m_policy.hlsExtraConnection = policy.hlsExtraConnection;
+    clientsecure.setCertCheck(policy.certCheck);
+    m_plClientSecure.setCertCheck(policy.certCheck);
+
+    // The proxy, written as programs usually write one: "http://host:port". The scheme says what kind of proxy it is:
+    // "http" (also meant by an address without a scheme) is an ordinary HTTP proxy, without a port 3128; "ssl" is a proxy that
+    // makes the encrypted connection to the server itself, without a port 8787.
+    const char* proxy = policy.proxy;
+    m_policy.proxyDoesTls = false;
+    if (proxy && strncmp(proxy, "http://", 7) == 0) {
+        proxy += 7;
+    } else if (proxy && strncmp(proxy, "ssl://", 6) == 0) {
+        proxy += 6;
+        m_policy.proxyDoesTls = true;
+    } else if (proxy && strstr(proxy, "://")) {
+        AUDIO_LOG_ERROR("The proxy {} is of a kind that is not supported, streams connect directly", proxy);
+        proxy = nullptr;
+    }
+    copy(m_policy.proxyHost, proxy);
+    m_policy.proxyPort = m_policy.proxyDoesTls ? PROXY_PORT_SSL : PROXY_PORT;
+    if (m_policy.proxyHost.valid()) {
+        int slash = m_policy.proxyHost.index_of('/');
+        if (slash >= 0) m_policy.proxyHost.get()[slash] = '\0';
+        int colon = m_policy.proxyHost.last_index_of(':');
+        if (colon > 0) {
+            m_policy.proxyPort = static_cast<uint16_t>(atoi(m_policy.proxyHost.get() + colon + 1));
+            m_policy.proxyHost.get()[colon] = '\0';
+        }
+    }
+    // only an ordinary proxy is asked for tunnels; the other kind never sees a TLS connection from here
+    clientsecure.setProxy(m_policy.proxyDoesTls ? nullptr : m_policy.proxyHost.c_get(), m_policy.proxyPort);
+    m_plClientSecure.setProxy(m_policy.proxyDoesTls ? nullptr : m_policy.proxyHost.c_get(), m_policy.proxyPort);
+}
+// —————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————
+bool Audio::connectClient(const char* host, uint16_t port) {
+    // Connects m_client to the stream's server, or to the proxy that stands in for it. An ordinary HTTP proxy stands in for http
+    // streams (an https stream gets its tunnel in TCP_ClientSecure); a proxy of the "ssl" kind stands in for every stream, and
+    // the connection to it is never encrypted. The proxy is then asked with the whole address in the request line (proxyPrefix).
+    if (m_policy.proxyHost.valid() && (m_policy.proxyDoesTls || !m_f_ssl)) {
+        m_client = (m_client == &m_plClient || m_client == &m_plClientSecure) ? &m_plClient : &client;
+        return m_client->connect(m_policy.proxyHost.get(), m_policy.proxyPort, m_timeout_ms);
+    }
+    return m_client->connect(host, port, m_f_ssl ? m_timeout_ms_ssl : m_timeout_ms);
+}
+// —————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————
+const char* Audio::proxyPrefix(const char* rqh_host) {
+    // what stands between "GET " and the path: nothing, or the scheme and host when a proxy is asked for the stream:
+    // "http://host", and for a proxy that makes the encrypted connection itself also "https://host"
+    if (!m_policy.proxyHost.valid() || (m_f_ssl && !m_policy.proxyDoesTls)) return "";
+    m_policy.requestPrefix.assignf("{}://{}", m_f_ssl ? "https" : "http", rqh_host);
+    return m_policy.requestPrefix.c_get();
+}
+// —————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————
+void Audio::appendPolicyHeaders(ps_ptr<char>& rqh, bool followUp) {
+    // the part of a request that the RequestPolicy decides: Range, User-Agent and the application's own lines
+    const char* user_agent = m_policy.userAgent.c_get();
+    if (followUp && m_policy.userAgentFollowUp.valid()) user_agent = m_policy.userAgentFollowUp.c_get();
+    if (followUp && m_f_alternative_user_agent && m_policy.userAgentRetry.valid()) user_agent = m_policy.userAgentRetry.c_get();
+
+    bool range = followUp ? m_policy.rangeOnFollowUp : m_policy.rangeOnFirst;
+    if (m_policy.extraHeaders.valid() && m_policy.extraHeaders.index_of_icase("range:") >= 0) range = false; // the application sends its own
+    if (range) rqh.append("Range: bytes=0-\r\n");
+    rqh.append("Accept: */*\r\n");
+    rqh.appendf("User-Agent: {}\r\n", user_agent);
+    if (m_policy.extraHeaders.valid()) rqh.append(m_policy.extraHeaders.c_get());
 }
 // —————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————
 
@@ -420,8 +528,6 @@ bool Audio::connecttohost(const char* host, const char* user, const char* pwd) {
         return false;
     } // max length in Chrome DevTools
 
-    const char* user_agent = "VLC/3.0.21 LibVLC/3.0.21";
-
     bool     res = false;   // return value
     uint16_t port = 0;      // port number
     uint16_t authLen = 0;   // length of authorization
@@ -465,20 +571,19 @@ bool Audio::connecttohost(const char* host, const char* user, const char* pwd) {
 
     setDefaults();
 
-    rqh.assignf("GET /{}", path);
+    rqh.assignf("GET {}/{}", proxyPrefix(rqh_host.c_get()), path);
     rqh.append(" HTTP/1.1\r\n");
     rqh.appendf("Host: {}\r\n", rqh_host);
     rqh.append("Icy-MetaData:1\r\n");
     rqh.append("Pragma: no-cache\r\n");
     rqh.append("Cache-Control: no-cache\r\n");
-    rqh.append("Accept: */*\r\n");
-    rqh.appendf("User-Agent: {}\r\n", user_agent);
+    appendPolicyHeaders(rqh, false);
     if (authLen > 0) {
         rqh.append("Authorization: Basic ");
         rqh.append(authorization);
         rqh.append("\r\n");
     }
-    rqh.append("Accept-Encoding: identity\r\n");
+    rqh.append("Accept-Encoding: identity;q=1,*;q=0\r\n");
     rqh.append("Connection: keep-alive\r\n\r\n");
 
     if (m_f_ssl) {
@@ -489,10 +594,9 @@ bool Audio::connecttohost(const char* host, const char* user, const char* pwd) {
     }
 
     timestamp = millis();
-    m_client->setTimeout(m_f_ssl ? m_timeout_ms_ssl : m_timeout_ms);
 
     info(*this, Audio::evt_info, "connect to: \"{}\" on port {} path \"/{}\"", hwoe.get(), port, path.get());
-    res = m_client->connect(hwoe.get(), port, m_f_ssl ? m_timeout_ms_ssl : m_timeout_ms);
+    res = connectClient(hwoe.get(), port);
 
     m_expectedCodec = CODEC_NONE;
     m_expectedPlsFmt = FORMAT_NONE;
@@ -517,6 +621,7 @@ bool Audio::connecttohost(const char* host, const char* user, const char* pwd) {
         if (extension.contains(".m3u8")) m_expectedPlsFmt = FORMAT_M3U8;
 
         m_currentHost = c_host;
+        m_segHost.clone_from(c_host); // the connection of client/clientsecure now belongs to this host
         m_lastHost = c_host;
         info(*this, Audio::evt_lasthost, "{}", m_lastHost.c_get());
         m_dataMode = HTTP_RESPONSE_HEADER; // Handle header
@@ -526,6 +631,38 @@ bool Audio::connecttohost(const char* host, const char* user, const char* pwd) {
         m_f_running = false;
     }
     return res;
+}
+// —————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————
+// HLS failover: is the other connection of the pair open to the server of the current request? Then use it once for this request.
+bool Audio::hlsFailover(const char* why) {
+    if (m_policy.hlsExtraConnection != HLS_EXTRA_CONN_ALWAYS || m_f_hlsOneConnection || m_f_failoverTried || !m_currentHost.valid()) return false;
+    const bool    otherIsPl = !m_f_lastRequestPl;
+    ps_ptr<char>& otherHost = otherIsPl ? m_plHost : m_segHost;
+    const bool    otherOpen = otherIsPl ? (m_plClient.connected() || m_plClientSecure.connected()) : (client.connected() || clientsecure.connected());
+    if (!otherOpen || !otherHost.valid()) return false;
+    auto cur = dismantle_host(m_currentHost.get());
+    auto oth = dismantle_host(otherHost.get());
+    if (!(cur.hwoe == oth.hwoe && cur.port == oth.port && cur.ssl == oth.ssl)) return false;
+    if (m_f_lastRequestPl) {
+        m_plClient.stop();
+        m_plClientSecure.stop();
+    } else {
+        client.stop();
+        clientsecure.stop();
+    } // the connection that failed
+    m_f_failoverTried = true;
+    info(*this, Audio::evt_info, "HLS: request failed ({}), using the other connection", why);
+    uint8_t& inARow = m_f_lastRequestPl ? m_plFailovers : m_segFailovers;
+    if (++inARow >= 2) { // the same connection failed twice in a row: one connection for the rest of this stream
+        m_plClient.stop();
+        m_plClientSecure.stop();
+        m_plHost.reset();
+        m_f_hlsOneConnection = true;
+        info(*this, Audio::evt_info, "HLS: an extra connection is not possible, using one connection");
+        return true; // the request goes again over the remaining connection
+    }
+    m_f_useOther = true;
+    return true;
 }
 // —————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————
 bool Audio::httpPrint(const char* host) {
@@ -567,8 +704,42 @@ bool Audio::httpPrint(const char* host) {
     if (query_string.strlen()) extension.appendf("?{}", query_string);
     path = urlencode(extension.get(), true);
 
-    if (!m_currentHost.valid()) m_currentHost.assign("");
-    auto dismantledLastHost = dismantle_host(m_currentHost.get());
+    // HLS: the media playlist has a connection of its own, beside the connection for the segments (m_policy.hlsExtraConnection).
+    // The segments often come from another server, and with one connection every change between playlist and segment closed it and
+    // opened a new one. Each pair of connections keeps its own record of the last request (m_plHost, m_segHost), whatever the
+    // playlist format is at the moment: stopSong() resets the format, and a retry must not take one server's connection for another's.
+    const bool f_hls2 = m_policy.hlsExtraConnection != HLS_EXTRA_CONN_NEVER && !m_f_hlsOneConnection && m_playlistFormat == FORMAT_M3U8;
+    bool       f_pl = f_hls2 && m_m3u8_host.valid() && c_host.equals(m_m3u8_host.get());
+    if (f_pl) {
+        auto       seg = dismantle_host(m_segHost.valid() ? m_segHost.get() : "");
+        const bool sameServer = seg.hwoe == hwoe && seg.port == port && seg.ssl == m_f_ssl; // the playlist is on the server of the segments
+        if (m_policy.hlsExtraConnection == HLS_EXTRA_CONN_OTHER_HOST) {
+            if (sameServer) f_pl = false; // one connection serves both
+        } else if (!m_f_plFirstDone) {    // HLS_EXTRA_CONN_ALWAYS: the first media playlist request goes over the open connection, the extra connection comes at the first reload
+            m_f_plFirstDone = true;
+            if (sameServer) f_pl = false;
+        }
+    }
+    if (f_hls2 && m_f_useOther) f_pl = !f_pl; // failover: the other connection, open to the same server
+    m_f_useOther = false;
+    TCP_Client&       tcp = f_pl ? m_plClient : client;
+    TCP_ClientSecure& tls = f_pl ? m_plClientSecure : clientsecure;
+    ps_ptr<char>&     connHost = f_pl ? m_plHost : (m_policy.hlsExtraConnection != HLS_EXTRA_CONN_NEVER ? m_segHost : m_currentHost); // last request on this connection
+
+    if (m_f_connectionClose) { // the server closes the connection of the last request
+        if (m_f_lastRequestPl) {
+            m_plClient.stop();
+            m_plClientSecure.stop();
+        } else {
+            client.stop();
+            clientsecure.stop();
+        }
+        m_f_connectionClose = false;
+    }
+    m_f_lastRequestPl = f_pl;
+
+    if (!connHost.valid()) connHost.assign("");
+    auto dismantledLastHost = dismantle_host(connHost.get());
     cur_hwoe = dismantledLastHost.hwoe;
 
     bool f_equal = true;
@@ -578,50 +749,54 @@ bool Audio::httpPrint(const char* host) {
         f_equal = false;
     }
     // Classic playlist entries often leave a stale keep-alive socket; force a fresh connection for the resolved stream URL.
-    if (m_playlistFormat != FORMAT_M3U8 && (m_dataMode == AUDIO_PLAYLISTINIT || m_dataMode == AUDIO_PLAYLISTDATA)) {
-        if (m_client && m_client->connected()) m_client->stop();
-        f_equal = false;
-    }
+    if (m_playlistFormat != FORMAT_M3U8 && (m_dataMode == AUDIO_PLAYLISTINIT || m_dataMode == AUDIO_PLAYLISTDATA)) { f_equal = false; }
 
-    const char* user_agent = "VLC/3.0.21 LibVLC/3.0.21";
-    if (m_f_alternative_user_agent) user_agent = "VLC/3.0.21 LibVLC/3.0.21 AppleWebKit/537.36 (KHTML, like Gecko)";
-
-    rqh.assignf("GET /{}", path);
+    rqh.assignf("GET {}/{}", proxyPrefix(rqh_host.c_get()), path);
     rqh.append(" HTTP/1.1\r\n");
     rqh.appendf("Host: {}\r\n", rqh_host);
     rqh.append("Icy-MetaData:1\r\n");
     rqh.append("Pragma: no-cache\r\n");
     rqh.append("Cache-Control: no-cache\r\n");
-    rqh.append("Range: bytes=0-\r\n");
-    rqh.append("Accept:*/*\r\n");
-    rqh.appendf("User-Agent: {}\r\n", user_agent);
-    rqh.append("Accept-Encoding: identity\r\n");
+    appendPolicyHeaders(rqh, true);
+    rqh.append("Accept-Encoding: identity;q=1,*;q=0\r\n");
     rqh.append("Connection: keep-alive\r\n\r\n");
 
     info(*this, Audio::evt_info, "next URL: \"{}\"", c_host.get());
 
-    if (f_equal == false || m_f_connectionClose) {
-        if (m_client->connected()) m_client->stop();
+    if (f_equal == false) {
+        tcp.stop();
+        tls.stop();
     }
-    m_f_connectionClose = false;
+    m_client = tcp.connected() ? static_cast<Network_Client*>(&tcp) : static_cast<Network_Client*>(&tls);
 
     if (!m_client->connected()) {
         if (m_f_ssl) {
-            m_client = &clientsecure;
+            m_client = &tls;
             if (m_f_ssl && port == 80) port = 443;
         } else {
-            m_client = &client;
+            m_client = &tcp;
         }
         if (f_equal) info(*this, Audio::evt_info, "The host has disconnected, reconnecting");
 
-        if (!m_client->connect(hwoe.get(), port, m_f_ssl ? m_timeout_ms_ssl : m_timeout_ms)) {
+        if (!connectClient(hwoe.get(), port)) {
+            if (f_hls2 && hlsFailover("connect")) return httpPrint(host);
+            if (f_hls2 && (f_pl || m_plClient.connected() || m_plClientSecure.connected())) { // two connections in use: go on with one
+                m_plClient.stop();                                                            // the playlist connection failed, or it may be what the server objects to; the segment connection stays
+                m_plClientSecure.stop();
+                m_plHost.reset();
+                m_f_lastRequestPl = false;
+                m_f_hlsOneConnection = true; // set before the retry, so that it cannot come here again
+                info(*this, Audio::evt_info, "HLS: an extra connection is not possible, using one connection");
+                return httpPrint(host);
+            }
             AUDIO_LOG_ERROR("connection lost {}", c_host.c_get());
             stopSong();
             return false;
         }
     }
+    connHost.clone_from(c_host);
     m_currentHost = c_host;
-    m_client->print(rqh.get());
+    if (m_client->print(rqh.get()) < 0 && f_hls2 && hlsFailover("send")) return httpPrint(host);
 
     if (extension.ends_with_icase(".mp3"))
         m_expectedCodec = CODEC_MP3;
@@ -655,6 +830,7 @@ bool Audio::httpPrint(const char* host) {
     m_dataMode = HTTP_RESPONSE_HEADER; // Handle header
     m_streamType = ST_WEBSTREAM;
     m_f_chunked = false;
+    m_f_contentGzip = false;
     AUDIO_LOG_DEBUG("playlistFormat {}, dataMode {}, streamType: {}", plsFmtStr[m_playlistFormat], dataModeStr[m_dataMode], streamTypeStr[m_streamType]);
     return true;
 }
@@ -712,10 +888,10 @@ bool Audio::httpRange(uint32_t seek, uint32_t length) {
     else
         range.assignf("Range: bytes={}-{}\r\n", seek, seek + length);
 
-    rqh.assignf("GET /{} HTTP/1.1\r\n", path.get());
+    rqh.assignf("GET {}/{} HTTP/1.1\r\n", proxyPrefix(rqh_host.c_get()), path.get());
     rqh.appendf("Host: {}\r\n", rqh_host.get());
     rqh.append("Accept: */*\r\n");
-    rqh.append("Accept-Encoding: identity\r\n");
+    rqh.append("Accept-Encoding: identity;q=1,*;q=0\r\n");
     rqh.append("Cache-Control: no-cache\r\n");
     rqh.append("Connection: keep-alive\r\n");
     rqh.appendf(range.c_get());
@@ -731,7 +907,7 @@ bool Audio::httpRange(uint32_t seek, uint32_t length) {
         m_client = &client;
     }
 
-    if (!m_client->connect(hwoe.get(), port, m_f_ssl ? m_timeout_ms_ssl : m_timeout_ms)) {
+    if (!connectClient(hwoe.get(), port)) {
         AUDIO_LOG_ERROR("connection lost {}", c_host.c_get());
         stopSong();
         return false;
@@ -838,7 +1014,7 @@ bool Audio::connecttospeech(const char* speech, const char* lang) {
 
     m_client = &client;
     info(*this, Audio::evt_info, "connect to \"{}\"", host);
-    if (!m_client->connect(host, 80)) {
+    if (!m_client->connect(host, 80, m_timeout_ms)) {
         AUDIO_LOG_ERROR("Connection failed");
         return false;
     }
@@ -1371,7 +1547,7 @@ int Audio::read_WAV_Header(uint8_t* data, size_t len) {
 // —————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————
 int Audio::read_FLAC_Header(uint8_t* data, size_t len) {
 
-    if (m_rflh.retvalue && m_controlCounter != 0) {
+    if (m_controlCounter != FLAC_BEGIN && m_rflh.retvalue) {
         if (m_rflh.retvalue > len) { // if returnvalue > bufferfillsize
             if (len > InBuff.getMaxBlockSize()) len = InBuff.getMaxBlockSize();
             m_rflh.retvalue -= len; // and wait for more bufferdata
@@ -2215,7 +2391,7 @@ int Audio::read_M4A_Header(uint8_t* data, size_t len) {
            |
          mdat contains the audio data                                                      */
 
-    if (m_m4aHdr.retvalue) {
+    if (m_controlCounter != M4A_BEGIN && m_m4aHdr.retvalue) { // Ignore pending skips from the previous file.
         if (m_m4aHdr.retvalue > UINT16_MAX) {
             int res = audioFileSeek(m_m4aHdr.headerSize);
             if (res >= 0) {
@@ -2244,9 +2420,9 @@ int Audio::read_M4A_Header(uint8_t* data, size_t len) {
         atom_name.copy_from(data + 4, 4);
 
         if (atom_name.equals("ftyp")) {
-            m_m4aHdr.sizeof_ftyp = atom_size.to_uint32(16);
             if (atom_struct) {
                 AUDIO_LOG_WARN("atom {} @ {}, size: {}, ends @ {}", atom_name.c_get(), m_m4aHdr.headerSize, (uint32_t)atom_size.to_uint32(16), m_m4aHdr.headerSize + (size_t)atom_size.to_uint32(16));
+                m_m4aHdr.sizeof_ftyp = atom_size.to_uint32(16);
             }
             m_controlCounter = M4A_FTYP;
         } else {
@@ -3023,8 +3199,15 @@ uint32_t Audio::stopSong() {
             if (m_client->connected()) {
                 if (isStream()) { info(*this, Audio::evt_info, "Closing web stream \"{}\"", m_lastHost.c_get()); }
                 if (isFile()) { info(*this, Audio::evt_info, "Closing web file \"{}\"", m_lastHost.c_get()); }
-                m_client->stop();
             }
+            m_client->stop(); // also when the server has already closed: frees the socket and the TLS session
+            client.stop();
+            clientsecure.stop();
+            m_plClient.stop();
+            m_plClientSecure.stop();
+            m_plHost.reset();
+            m_segHost.reset();
+            m_f_lastRequestPl = false;
             if (m_audiofile) {
                 info(*this, Audio::evt_info, "Closing audio file \"{}\"", m_audiofile.name());
                 m_audiofile.close();
@@ -3053,7 +3236,7 @@ bool Audio::pauseResume() {
         retVal = true;
         if (!m_f_running) {
             m_outBuff.clear();
-            m_resamplesBuff.clear(); // Clear SamplesBuffer
+            memset(m_resamplesBuff.get(), 0, m_resamplesBuffSize * sizeof(int16_t)); // Clear SamplesBuffer
             m_validSamples = 0;
             m_caSa.sourceWordsConsumed = 0;
             m_caSa.resampled = false;
@@ -3226,8 +3409,14 @@ void Audio::playChunk() {
     if (SamplesBuff.bufferFilled() == 0) return; // nothing to do
 
     if (m_f_firstChunkCall) {
+        // Allow one full DMA cycle after the previous stream's last write.
+        // Unsigned subtraction also works across a callback counter wrap.
+        if (m_dmaWritePending) {
+            const uint32_t elapsed = m_dmaSentDesc.load(std::memory_order_relaxed) - m_dmaSentAtLastWrite;
+            if (elapsed < m_i2s_chan_cfg.dma_desc_num) return;
+            m_dmaWritePending = false;
+        }
         m_f_firstChunkCall = false;
-        m_dmaFreeDesc = 0;
     }
 
     // --------------------------------- prepare Bluetooth -----------------------------------------
@@ -3251,59 +3440,65 @@ void Audio::playChunk() {
     }
     // ----------------------------------------------------------------------------------------------
 
+    if (m_dmaSentDesc.load(std::memory_order_relaxed) == m_dmaSentAtEnable) return; // no free buffer until the first one has been sent
+
     bool continueI2S = true;
     m_plCh.err = ESP_OK;
 
-    if (SamplesBuff.bufferFilled()) {
-        if (m_dmaFreeDesc.load(std::memory_order_acquire) > settings.DMA_DESC_NUM) m_dmaFreeDesc = 0; // empty run
-
-        while (m_dmaFreeDesc.load(std::memory_order_acquire) > 0) { // m_dmaFreeDesc is atomic!
-
-            //------------------------------------------------------------------------------------------------------
-            // RingBuffer -> m_i2sWorkBuff
-            //------------------------------------------------------------------------------------------------------
-            size_t readWords = std::min(SamplesBuff.bufferFilled(), m_work_words);
-            readWords &= ~static_cast<size_t>(1);
-            if (readWords == 0) break;
-            SamplesBuff.peek_words(m_i2sWorkBuff.get(), readWords);
-            //-------------------------------------------------------------------------------------------------------
-            // samples manipulation
-            //-------------------------------------------------------------------------------------------------------
-            audio_process_raw_samples(m_i2sWorkBuff.get(), readWords);
-
-            if (settings.VU_LEVEL) calculateVUlevel(m_i2sWorkBuff.get(), readWords);
-            if (settings.SPECTRUM) calculateSpectrum(m_i2sWorkBuff.get(), readWords);
-            if (settings.IIR_FILTER) IIR_filter(m_i2sWorkBuff.get(), readWords);
-            if (m_f_forceMono) stereo2mono(m_i2sWorkBuff.get(), readWords);
-            if (settings.VOLUME_CONTROL) Gain(m_i2sWorkBuff.get(), readWords);
-            if (settings.ANTI_AUTOMUTE) antiAutoMute(m_i2sWorkBuff.get(), readWords);
-            if (bt_source.connected()) bt_source.getChunk(m_i2sWorkBuff.get(), readWords);
-
-            audio_process_i2s(m_i2sWorkBuff.get(), (int32_t)readWords, &continueI2S);
-            //--------------------------------------------------------------------------------------------------------
-            // m_i2sWorkBuff -> I2S
-            //--------------------------------------------------------------------------------------------------------
-
-            size_t bytesConsumed = 0, wordsConsumed = 0;
-            if (continueI2S) {
-                size_t validBytes = readWords * sizeof(int32_t);
-                m_plCh.err = i2s_channel_write(m_i2s_tx_handle, m_i2sWorkBuff.get(), validBytes, &bytesConsumed, 10);
-                wordsConsumed = bytesConsumed / sizeof(int32_t); // `bytesConsumed` is a multiple of 4, given that there are 4 bytes per sample
-            } else {
-                wordsConsumed = readWords;
-            }
-
-            if (wordsConsumed == 0) {
-                AUDIO_LOG_DEBUG("i2s write err={:X} consumed={} freeDesc={}", m_plCh.err, bytesConsumed, m_dmaFreeDesc.load());
-                m_dmaFreeDesc.fetch_sub(1, std::memory_order_release);
-                break;
-            }
-
-            if (wordsConsumed != readWords) { AUDIO_LOG_WARN("partial write: {} / {}", bytesConsumed, readWords * sizeof(int32_t)); }
-
-            SamplesBuff.wordsConsumed(wordsConsumed);
-            m_dmaFreeDesc.fetch_sub(1, std::memory_order_release);
+    constexpr uint32_t maxWaterMark = 90;
+    while (SamplesBuff.bufferFilled()) {
+        i2s_tuning_info_t info{};
+        const esp_err_t   err = i2s_channel_tune_rate(m_i2s_tx_handle, nullptr, &info);
+        if (err != ESP_OK) {
+            AUDIO_LOG_ERROR("Cannot read I2S DMA water mark: {:X}", err);
+            break;
         }
+        if (info.water_mark >= maxWaterMark) break;
+
+        //------------------------------------------------------------------------------------------------------
+        // RingBuffer -> m_i2sWorkBuff
+        //------------------------------------------------------------------------------------------------------
+        size_t readWords = std::min(SamplesBuff.bufferFilled(), m_work_words);
+        readWords &= ~static_cast<size_t>(1);
+        if (readWords == 0) break;
+        SamplesBuff.peek_words(m_i2sWorkBuff.get(), readWords);
+        //-------------------------------------------------------------------------------------------------------
+        // samples manipulation
+        //-------------------------------------------------------------------------------------------------------
+        audio_process_raw_samples(m_i2sWorkBuff.get(), readWords);
+
+        if (settings.VU_LEVEL) calculateVUlevel(m_i2sWorkBuff.get(), readWords);
+        if (settings.SPECTRUM) calculateSpectrum(m_i2sWorkBuff.get(), readWords);
+        if (settings.IIR_FILTER) IIR_filter(m_i2sWorkBuff.get(), readWords);
+        if (m_f_forceMono) stereo2mono(m_i2sWorkBuff.get(), readWords);
+        if (settings.VOLUME_CONTROL) Gain(m_i2sWorkBuff.get(), readWords);
+        if (settings.ANTI_AUTOMUTE) antiAutoMute(m_i2sWorkBuff.get(), readWords);
+        if (bt_source.connected()) bt_source.getChunk(m_i2sWorkBuff.get(), readWords);
+
+        audio_process_i2s(m_i2sWorkBuff.get(), (int32_t)readWords, &continueI2S);
+        //--------------------------------------------------------------------------------------------------------
+        // m_i2sWorkBuff -> I2S
+        //--------------------------------------------------------------------------------------------------------
+
+        size_t bytesConsumed = 0, wordsConsumed = 0;
+        size_t validBytes = readWords * sizeof(int32_t);
+        if (!continueI2S) memset(m_i2sWorkBuff.get(), 0, validBytes); // the application has the samples, silence paces the decoder
+        m_plCh.err = i2s_channel_write(m_i2s_tx_handle, m_i2sWorkBuff.get(), validBytes, &bytesConsumed, 10);
+        if (bytesConsumed > 0) {
+            m_dmaSentAtLastWrite = m_dmaSentDesc.load(std::memory_order_relaxed);
+            m_dmaWritePending = true;
+        }
+        wordsConsumed = continueI2S ? bytesConsumed / sizeof(int32_t) : readWords; // `bytesConsumed` is a multiple of 4, given that there are 4 bytes per sample
+
+        if (wordsConsumed == 0) {
+            AUDIO_LOG_DEBUG("i2s write err={:X} consumed={}", m_plCh.err, bytesConsumed);
+            break;
+        }
+
+        if (wordsConsumed != readWords) { AUDIO_LOG_WARN("partial write: {} / {}", bytesConsumed, readWords * sizeof(int32_t)); }
+
+        SamplesBuff.wordsConsumed(wordsConsumed);
+        if (m_plCh.err != ESP_OK) break;
     }
 
     //------------------------------------------------------------------------------------------------------------------------------------------------
@@ -3380,25 +3575,30 @@ void Audio::loop() {
                 }
                 break;
             case AUDIO_PLAYLISTINIT:
-                if (readPlayListData())
+                if (readPlayListData()) {
+                    m_lVar.pl_errors = 0;
                     break;
-                else { // readPlayListData == false means connect to m3u8 URL
+                } else if (++m_lVar.pl_errors == 3) { // asking again and again would not end
+                    AUDIO_LOG_ERROR("the playlist could not be read");
+                    stopSong();
+                    break;
+                } else { // readPlayListData == false means connect to m3u8 URL
                     httpPrint(m_m3u8_host.get());
                     m_dataMode = HTTP_RESPONSE_HEADER; // we have a new playlist now
                     break;
                 }
             case AUDIO_PLAYLISTDATA:
                 host = parsePlaylist_M3U8();
-                if (!m_f_running) break; // playlist was refused
-                if (host.valid()) { // host contains the next playlist URL
+                if (!m_f_running) break; // the playlist was refused
+                if (host.valid()) {      // host contains the next playlist URL
                     httpPrint(host.get());
                     m_dataMode = HTTP_RESPONSE_HEADER;
                 } else { // host == NULL means connect to m3u8 URL
-                    if (m_lVar.no_host_timer > millis()) {
+                    if (m_lVar.no_host_timer && millis() - m_lVar.no_host_timer < 10000) {
                         // AUDIO_LOG_DEBUG("wait");
                         break;
                     }
-                    if (m_f_stream) m_lVar.no_host_timer = millis() + 2000;
+                    if (m_f_stream) m_lVar.no_host_timer = millis() | 1; // time of this request, 0 = none yet
                     httpPrint(m_m3u8_host.get());
                     m_dataMode = HTTP_RESPONSE_HEADER; // we have a new playlist now
                 }
@@ -3418,6 +3618,102 @@ void Audio::loop() {
     }
 }
 // —————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————
+// Reads the rest of a gzip playlist body (the bytes read ahead are in rb), inflates it into out. Chunked bodies and bodies of
+// unknown length are read to their end; the gzip member is: 10 byte header (+ optional fields), deflate data, CRC32, ISIZE.
+bool Audio::inflateGzipBody(ps_ptr<char>& rb, size_t& rbLen, size_t& rbPos, size_t plSize, uint32_t& ctl, ps_ptr<char>& out, size_t& outLen) {
+#if AUDIO_HAS_TINFL
+    const size_t    gzCap = 192 * 1024;       // compressed
+    const size_t    outCap = 1024 * 1024;     // inflated
+    ps_ptr<uint8_t> gz;
+    size_t          have = 0;
+    int32_t         chunkLen = 0;
+    uint16_t        readedBytes = 0;
+    const bool      f_toEnd = !m_f_chunked && !m_audioFileSize; // no length: read while data keeps arriving
+    uint32_t        t = millis();
+
+    gz.alloc(gzCap, "plGzip");
+    if (!gz.valid()) return false;
+    if (m_f_chunked && plSize == 0) return false;
+    while (true) {
+        while (rbPos < rbLen) { // bytes already read
+            if (have == gzCap) return false;
+            gz[have++] = static_cast<uint8_t>(rb[rbPos++]);
+            ctl++;
+            t = millis();
+        }
+        if (!f_toEnd && ctl >= plSize) {
+            if (m_f_chunked) {
+                chunkLen = getChunkSize(&readedBytes); // the next chunk's size, 0 = the end
+                while (chunkLen < 0) {
+                    if (millis() - t > 3000) return false;
+                    vTaskDelay(2 / portTICK_PERIOD_MS);
+                    chunkLen = getChunkSize(&readedBytes);
+                }
+                if (chunkLen > 0) {
+                    plSize += chunkLen;
+                    continue;
+                }
+            }
+            break;
+        }
+        size_t want = 4096;
+        if (!f_toEnd && plSize - ctl < want) want = plSize - ctl;
+        int32_t n = audioFileRead(reinterpret_cast<uint8_t*>(rb.get()), want);
+        if (n > 0) {
+            rbLen = n;
+            rbPos = 0;
+            t = millis();
+            continue;
+        }
+        if (millis() - t > (f_toEnd ? 400 : 3000)) {
+            if (f_toEnd && have) break; // the end of a body of unknown length
+            return false;
+        }
+        vTaskDelay(2 / portTICK_PERIOD_MS);
+    }
+    // the gzip member
+    if (have < 18 || gz[0] != 0x1f || gz[1] != 0x8b || gz[2] != 8) return false;
+    uint8_t  flg = gz[3];
+    size_t   pos = 10;
+    if (flg & 4) { // FEXTRA
+        if (pos + 2 > have) return false;
+        pos += 2 + (gz[pos] | gz[pos + 1] << 8);
+    }
+    if (flg & 8) { // FNAME
+        while (pos < have && gz[pos]) pos++;
+        pos++;
+    }
+    if (flg & 16) { // FCOMMENT
+        while (pos < have && gz[pos]) pos++;
+        pos++;
+    }
+    if (flg & 2) pos += 2; // FHCRC
+    if (pos + 8 > have) return false;
+    uint32_t isize = gz[have - 4] | gz[have - 3] << 8 | gz[have - 2] << 16 | static_cast<uint32_t>(gz[have - 1]) << 24; // inflated size
+    // zip bomb guard: ISIZE comes from the server. The output never exceeds outCap (the inflate stops at the buffer end, and fails),
+    // the input never exceeds gzCap, and a ratio beyond 100:1 is not a playlist (real ones: about 10:1).
+    if (isize == 0 || isize > outCap || isize / 100 > have) {
+        AUDIO_LOG_WARN("gzip playlist of {} bytes inflates to {}: refused", have, isize);
+        return false;
+    }
+    out.alloc(isize + 1, "plInflated");
+    if (!out.valid()) return false;
+    size_t n = tinfl_decompress_mem_to_mem(out.get(), isize, gz.get() + pos, have - pos - 8, 0); // raw deflate, no zlib header
+    if (n != isize) {
+        AUDIO_LOG_WARN("gzip playlist: inflate failed");
+        return false;
+    }
+    out[isize] = '\0';
+    outLen = isize;
+    info(*this, Audio::evt_info, "gzip playlist: {} bytes inflated to {}", have, isize);
+    return true;
+#else
+    (void)rb; (void)rbLen; (void)rbPos; (void)plSize; (void)ctl; (void)out; (void)outLen;
+    AUDIO_LOG_WARN("gzip playlist, but this build has no inflate");
+    return false;
+#endif
+}
+
 bool Audio::readPlayListData() {
 
     int32_t      chunkLen = 0;
@@ -3427,9 +3723,47 @@ bool Audio::readPlayListData() {
     uint32_t     ctl = 0;
     size_t       plSize = 0;
     uint32_t     t = millis();
+    ps_ptr<char> rb;                            // read buffer, the connection is read in blocks
+    size_t       rbLen = 0;                     // bytes in rb
+    size_t       rbPos = 0;                     // next byte in rb
+    int32_t      firstSeg = -1;                 // index in m_playlistContent of the first #EXTINF
+    int32_t      lastSeg[4] = {-1, -1, -1, -1}; // index in m_playlistContent of the latest #EXTINF lines, newest last
+    bool         f_lastPlayedFound = false;
+    const size_t rbSize = 4096;
+    ps_ptr<char> inflated;      // a gzip playlist: the inflated text, read line by line from memory
+    size_t       infLen = 0;    // bytes in inflated (0 = the playlist is read from the connection)
+    size_t       infPos = 0;    // next byte of inflated
+    const bool   f_gz = m_f_contentGzip; // the response said Content-Encoding: gzip
 
-    auto detectTimeout = [&](uint32_t t, ps_ptr<char> l) -> bool {
-        if (t + 2000 < millis()) {
+    // next byte of the playlist, -1 if none arrives in time. Never reads beyond the content length or the current chunk.
+    auto nextByte = [&]() -> int {
+        if (infLen) return infPos < infLen ? static_cast<uint8_t>(inflated[infPos++]) : -1;
+        while (rbPos == rbLen) {
+            size_t want = rbSize;
+            if (plSize && plSize - ctl < want) want = plSize - ctl;
+            int32_t n = audioFileRead(reinterpret_cast<uint8_t*>(rb.get()), want);
+            if (n > 0) {
+                rbLen = n;
+                rbPos = 0;
+                break;
+            }
+            if (millis() - t > 2000) return -1;
+            vTaskDelay(2 / portTICK_PERIOD_MS);
+        }
+        return static_cast<uint8_t>(rb[rbPos++]);
+    };
+
+    // is this playlist line the segment that was played last? (m_playlistBuff holds its complete URL)
+    auto isLastPlayed = [&](ps_ptr<char>& line) -> bool {
+        size_t l = line.strlen();
+        size_t n = m_playlistBuff.strlen();
+        if (l == 0 || l > n) return false;
+        if (strcmp(m_playlistBuff.get() + n - l, line.get()) != 0) return false;
+        return l == n || line[0] == '/' || m_playlistBuff[n - l - 1] == '/';
+    };
+
+    auto detectTimeout = [&](uint32_t t, const char* l) -> bool {
+        if (millis() - t > 2000) {
             AUDIO_LOG_WARN("Timeout while readPlayListData, {}", l);
             if (m_f_chunked) getChunkSize(0, true);
             return true;
@@ -3463,13 +3797,29 @@ bool Audio::readPlayListData() {
     }
 
     pl.alloc(2048, "pl");
+    rb.alloc(rbSize, "plReadBuff");
     // delete all memory in m_playlistContent
     m_playlistContent.clear();
+
+    // Some servers send gzip although the request says identity (HLS playlists of ARD, WDR, RTP ...). It is not asked for: the
+    // Content-Encoding header of the response decides. The whole body is read, inflated with the chip's ROM inflate, and the
+    // lines are then read from the inflated text.
+    {
+        if (f_gz) {
+            if (!inflateGzipBody(rb, rbLen, rbPos, plSize, ctl, inflated, infLen)) {
+                AUDIO_LOG_WARN("gzip playlist could not be read");
+                goto exit;
+            }
+            plSize = infLen; // the inflated text is the playlist now
+            ctl = 0;
+            infPos = 0;
+        }
+    }
 
     t = millis();
     while (true) { // outer while
         if (detectTimeout(t, "outer while")) goto exit;
-        pl.clear(); // playlistLine
+        pl[0] = '\0'; // playlistLine; every exit of the loops below terminates it
 
         while (true) { // inner while
             if (detectTimeout(t, "inner while")) goto exit;
@@ -3478,11 +3828,16 @@ bool Audio::readPlayListData() {
                 if (detectTimeout(t, "super inner while")) goto exit;
 
                 if (ctl == plSize) break;
-                if (plSize == 0 && m_client->available() == 0) { // have no contentlength and no chunklen
+                if (plSize == 0 && rbPos == rbLen && m_client->available() == 0) { // have no contentlength and no chunklen
                     pl[pos] = '\0';
                     break;
                 }
-                pl[pos] = audioFileRead();
+                int b = nextByte();
+                if (b < 0) {
+                    detectTimeout(t, "no data");
+                    goto exit;
+                }
+                pl[pos] = b;
                 ctl++;
                 if (pl[pos] == '\n') {
                     pl[pos] = '\0';
@@ -3542,14 +3897,41 @@ bool Audio::readPlayListData() {
 
         // AUDIO_LOG_INFO("current playlist line: {}", pl.get());
         if (pl.size() > 0) m_playlistContent.emplace_back(pl);
+        // A live playlist can list hours of segments. Once a segment of it has been played, the entries before that segment are not
+        // needed any more: drop them while reading, so that a reload does not have to keep and process the whole list every time.
+        // If the segment is not in the playlist any more, the latest entries remain.
+        if (m_playlistFormat == FORMAT_M3U8 && m_playlistBuff.valid() && !f_lastPlayedFound) {
+            if (pl.starts_with("#EXTINF:")) {
+                int32_t idx = m_playlistContent.size() - 1;
+                if (firstSeg < 0) firstSeg = idx;
+                if (lastSeg[0] > firstSeg) { // keep the latest entries only
+                    int32_t n = lastSeg[0] - firstSeg;
+                    m_playlistContent.erase(m_playlistContent.begin() + firstSeg, m_playlistContent.begin() + lastSeg[0]);
+                    for (int32_t& k : lastSeg) k -= n;
+                    idx -= n;
+                }
+                lastSeg[0] = lastSeg[1];
+                lastSeg[1] = lastSeg[2];
+                lastSeg[2] = lastSeg[3];
+                lastSeg[3] = idx;
+            } else if (firstSeg >= 0 && pl[0] != '#' && isLastPlayed(pl)) {
+                m_playlistContent.erase(m_playlistContent.begin() + firstSeg, m_playlistContent.begin() + lastSeg[3]);
+                f_lastPlayedFound = true;
+            }
+        }
 
         // termination conditions
         // 1. The http response header returns a value for contentLength -> read chars until contentLength is reached
         // 2. no contentLength, but Transfer-Encoding:chunked -> compute chunksize and read until chunksize is reached
         // 3. no chunksize and no contentlengt, but Connection: close -> read all available chars
         if (ctl == plSize) {
-            if (m_f_chunked) {
+            if (m_f_chunked && !f_gz) {
                 chunkLen = getChunkSize(&readedBytes); // expected: "\r\n\0\r\n\r\n" if ready
+                while (chunkLen < 0) {                 // the next chunk size has not arrived yet, an incomplete playlist must not be used
+                    if (detectTimeout(t, "chunk size")) goto exit;
+                    vTaskDelay(2 / portTICK_PERIOD_MS);
+                    chunkLen = getChunkSize(&readedBytes);
+                }
                 if (chunkLen > 0) {
                     plSize += chunkLen;
                     continue; // next round
@@ -3566,6 +3948,7 @@ exit:
     m_playlistContent.clear();
     m_playlistContent.shrink_to_fit();
     getChunkSize(0, true);
+    m_client->stop(); // the rest of the playlist may still be on its way, the next response must not be read behind it
     return false;
 }
 // —————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————-
@@ -3802,6 +4185,15 @@ uint16_t Audio::accomplish_m3u8_url() {
                                                       //  chunklist:  http://station.com/aaa/bbb/ddd.aac
                                                       //  result:     http://station.com/aaa/bbb/ddd.aac
             tmp = m_m3u8_host;
+            if (m_linesWithURL[i].starts_with("//")) { //  playlist:   https://station.com/aaa/bbb/xxx.m3u8
+                                                       //  chunklist:  //cdn.station.com/ccc/ddd.aac
+                                                       //  result:     https://cdn.station.com/ccc/ddd.aac
+                int idx = tmp.index_of(':');
+                tmp[idx + 1] = '\0';
+                tmp.append(m_linesWithURL[i].get());
+                m_linesWithURL[i].clone_from(tmp);
+                continue;
+            }
             if (m_linesWithURL[i][0] != '/') { //  playlist:   http://station.com/aaa/bbb/xxx.m3u8  // tmp
                                                //  chunklist:  ddd.aac                              // m_linesWithURL[i]
                                                //  result:     http://station.com/aaa/bbb/ddd.aac   // m_linesWithURL[i]
@@ -3884,7 +4276,7 @@ ps_ptr<char> Audio::parsePlaylist_M3U8() {
 
     uint32_t lines = m_playlistContent.size();
     bool     f_haveRedirection = false;
-    bool     f_endList = false;
+    bool     f_endList = false; // #EXT-X-ENDLIST: the playlist is complete (not live)
 
     if (lines) {
         bool addNextLine = false;
@@ -3894,7 +4286,7 @@ ps_ptr<char> Audio::parsePlaylist_M3U8() {
             // AUDIO_LOG_INFO("pl{} = {}", i, m_playlistContent[i].get());
             if (m_playlistContent[i].starts_with("#EXT-X-STREAM-INF:")) { f_haveRedirection = true; /*AUDIO_LOG_ERROR("we have a redirection");*/ }
             if (m_playlistContent[i].starts_with("#EXT-X-ENDLIST")) f_endList = true;
-            if (m_playlistContent[i].starts_with("#EXT-X-MAP:")) {
+            if (m_playlistContent[i].starts_with("#EXT-X-MAP:")) { // fMP4 segments, their frames have no ADTS header
                 AUDIO_LOG_ERROR("HLS with fMP4 segments (EXT-X-MAP) not supported");
                 stopSong();
                 return {};
@@ -3913,15 +4305,18 @@ ps_ptr<char> Audio::parsePlaylist_M3U8() {
         if (!f_haveRedirection) {
             accomplish_m3u8_url();
             if (prepare_first_m3u8_url(m_playlistBuff) == 0 && !f_endList) {
+                // No segment of this live playlist has been played yet: start near the live edge, not at the oldest segment.
+                // A playlist with a long time-shift window (e.g. 3 hours) would otherwise play hours behind live.
+                // Keep at least three segments (RFC 8216 6.3.3) and at least 30 seconds, so the buffer gets a head start.
                 size_t keep = 0;
                 float  seconds = 0;
                 if (m_linesWithEXTINF.size() == m_linesWithURL.size()) {
                     for (size_t i = m_linesWithEXTINF.size(); i > 0 && (keep < 3 || seconds < 30.0f); i--) {
-                        seconds += strtof(m_linesWithEXTINF[i - 1].get() + 8, nullptr);
+                        seconds += strtof(m_linesWithEXTINF[i - 1].get() + 8, nullptr); // "#EXTINF:<duration>,"
                         keep++;
                     }
                 } else {
-                    keep = m_linesWithURL.size();
+                    keep = m_linesWithURL.size(); // the durations cannot be matched: keep everything
                 }
                 while (m_linesWithURL.size() > keep) m_linesWithURL.pop_front();
                 if (m_linesWithEXTINF.size() > m_linesWithURL.size()) m_linesWithEXTINF.erase(m_linesWithEXTINF.begin(), m_linesWithEXTINF.end() - m_linesWithURL.size());
@@ -4157,11 +4552,11 @@ void Audio::processLocalFile() {
 
     // end of file reached? - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
     if (m_f_eof) {                        // m_f_eof and m_f_ID3v1TagFound will be set in playAudioData()
-        if (SamplesBuff.bufferFilled()) { // wait for Core 0 audioTask to drain before stopSong()
-            vTaskDelay(1);
+        if (SamplesBuff.bufferFilled()) { // something to play before stopSong()
+            playChunk();
             return;
         }
-        if(settings.FILE_LOOP_COUNTER){
+        if (settings.FILE_LOOP_COUNTER) {
             settings.FILE_LOOP_COUNTER--;
             m_f_eof = false;
             setAudioPlayTime(0);
@@ -4204,6 +4599,7 @@ void Audio::processWebStream() {
         m_pwst.chunkSize = 0;
         m_metacount = m_metaint;
         m_f_allDataReceived = false;
+        m_pwst.firstDataTime = 0;
         readMetadata(0, &readedBytes, true);
         getChunkSize(0, true);
         m_audioFilePosition = 0;
@@ -4248,40 +4644,37 @@ void Audio::processWebStream() {
     if (m_metaint) m_pwst.writeSpace = std::min(m_pwst.writeSpace, m_metacount);
 
     // buffer fill routine - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
-    uint32_t totalAdded = 0;
-    for (uint8_t drainPass = 0; drainPass < 8 && m_pwst.availableBytes; drainPass++) {
-        uint32_t ws = std::min(m_pwst.writeSpace, (uint32_t)InBuff.writeSpace());
-        if (ws == 0) break;
-        int32_t bytesAddedToBuffer = audioFileRead(InBuff.getWritePtr(), std::min(ws, (uint32_t)UINT16_MAX));
-        if (bytesAddedToBuffer <= 0) break;
-        totalAdded += (uint32_t)bytesAddedToBuffer;
-        m_pwst.writeSpace = (ws > (uint32_t)bytesAddedToBuffer) ? (ws - (uint32_t)bytesAddedToBuffer) : 0;
-        if (m_metaint) m_metacount -= bytesAddedToBuffer;
-        if (m_f_chunked) m_pwst.chunkSize -= bytesAddedToBuffer;
-        InBuff.bytesWritten(bytesAddedToBuffer);
-        if ((m_metaint && m_metacount == 0) || (m_f_chunked && m_pwst.chunkSize == 0)) break;
-        uint32_t nextSpace = (uint32_t)InBuff.writeSpace();
-        if (m_f_chunked) nextSpace = std::min(nextSpace, m_pwst.chunkSize);
-        if (m_metaint)   nextSpace = std::min(nextSpace, m_metacount);
-        if (nextSpace == 0) break;
-        m_pwst.availableBytes = m_client->available();
-        m_pwst.writeSpace     = std::min<uint32_t>(nextSpace, UINT16_MAX);
+    if (m_pwst.availableBytes) {
+        for (uint8_t drainPass = 0; drainPass < 8; drainPass++) {
+            uint32_t ws = std::min(m_pwst.writeSpace, (uint32_t)InBuff.writeSpace());
+            if (m_metaint) ws = std::min(ws, m_metacount);
+            if (m_f_chunked) ws = std::min(ws, m_pwst.chunkSize);
+            if (ws == 0) break;
+            int32_t bytesAddedToBuffer = audioFileRead(InBuff.getWritePtr(), std::min(ws, (uint32_t)UINT16_MAX));
+            if (bytesAddedToBuffer <= 0) break;
+            m_pwst.writeSpace -= bytesAddedToBuffer;
+            if (m_metaint) m_metacount -= bytesAddedToBuffer;
+            if (m_f_chunked) m_pwst.chunkSize -= bytesAddedToBuffer;
+            InBuff.bytesWritten(bytesAddedToBuffer);
+            if (!m_pwst.firstDataTime) m_pwst.firstDataTime = millis() | 1;
+            if ((m_metaint && m_metacount == 0) || (m_f_chunked && m_pwst.chunkSize == 0)) break;
+            m_pwst.availableBytes = m_client->available();
+            if (!m_pwst.availableBytes || InBuff.writeSpace() == 0) break;
+        }
     }
-    if (totalAdded > 0 && m_pwst.availableBytes == 0) m_pwst.availableBytes = totalAdded;
 
     // if the buffer is often almost empty issue a warning - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
     if (m_f_stream) {
-        if (!m_f_allDataReceived) streamDetection(m_pwst.availableBytes);
-    }
-    if (!m_pwst.f_clientIsConnected && m_pwst.availableBytes == 0 && !m_f_allDataReceived) {
-        if (m_f_tts) {
-            if (InBuff.bufferFilled() > 0) m_f_allDataReceived = true;
-            else m_f_eof = true;
-        } else if (InBuff.bufferFilled() < m_pwst.maxFrameSize) {
-            info(*this, Audio::evt_info, "Stream socket closed -> reconnecting...");
-            connecttohost(m_lastHost.get());
-            return;
-        }
+        // the server closed the connection and everything has been read: nothing more will arrive (a TTS answer ends this way and is not a lost stream)
+        const bool serverClosed = !m_pwst.f_clientIsConnected && !m_pwst.availableBytes && !m_f_tts;
+        if (!m_f_allDataReceived) streamDetection(m_pwst.availableBytes, serverClosed);
+        if (!m_pwst.f_clientIsConnected) {
+            if (m_f_tts && !m_f_allDataReceived) m_f_allDataReceived = true;
+        } // connection closed (OpenAi)
+    } else if (!m_f_allDataReceived && !m_f_tts && !m_pwst.f_clientIsConnected && !m_pwst.availableBytes) {
+        info(*this, Audio::evt_info, "Stream socket closed -> reconnecting...");
+        connecttohost(m_lastHost.get());
+        return;
     }
 
     if (!m_decoder && InBuff.bufferFilled() > 127) {
@@ -4292,6 +4685,9 @@ void Audio::processWebStream() {
     }
 
     // start audio decoding - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+    // An Ogg stream needs only whole pages (see playAudioData()), so a slow one starts after OGG_STREAM_START_MS instead of
+    // waiting for maxFrameSize (64 KB, about 80 s at 6 kbit/s); the time is the margin against late pages while it plays.
+    bool oggStart = m_f_ogg && m_decoder && m_pwst.firstDataTime && millis() - m_pwst.firstDataTime >= settings.OGG_STREAM_START_MS;
     if (!m_f_stream) {
         if (s_pwsPrebufStartMs == 0) s_pwsPrebufStartMs = millis();
         const size_t   minStart = std::min<size_t>(m_pwst.maxFrameSize + 2048, InBuff.getBufsize() / 2);
@@ -4300,12 +4696,12 @@ void Audio::processWebStream() {
         const uint32_t maxWait  = s_pwsWasUnderrun ? 6500UL : ((m_codec == CODEC_AAC) ? 3500UL : 1200UL);
         const uint32_t elapsed  = millis() - s_pwsPrebufStartMs;
         const size_t   filled   = InBuff.bufferFilled();
-        bool ready = m_f_allDataReceived ||
+        bool ready = m_f_allDataReceived || oggStart ||
                      (filled >= hiStart) ||
                      (filled > minStart && (m_f_tts || (m_codec != CODEC_AAC && m_codec != CODEC_MP3) || elapsed >= maxWait));
         if (ready) {
             info(*this, Audio::evt_info, "stream ready ({} bytes in {} ms)", (unsigned)filled, (unsigned)elapsed);
-            m_f_stream = true; // ready to play the audio data
+            m_f_stream = true;
             s_pwsPrebufStartMs = 0;
         }
     } else {
@@ -4320,8 +4716,8 @@ void Audio::processWebStream() {
     }
 
     if (m_f_eof) {
-        if (SamplesBuff.bufferFilled()) { // wait for Core 0 audioTask to drain before stopSong()
-            vTaskDelay(1);
+        if (SamplesBuff.bufferFilled()) { // something to play before stopSong()
+            playChunk();
             return;
         }
         stopSong();
@@ -4397,7 +4793,7 @@ void Audio::processWebFile() {
             return;
         } else {
             if (m_resumeFilePos == -1) {
-                if (InBuff.bufferFilled() > 2 * InBuff.getMaxBlockSize()) {
+                if (InBuff.bufferFilled() > 2 * InBuff.getMaxBlockSize() || (m_audioFileSize > 0 && m_audioFilePosition >= m_audioFileSize)) {
                     m_f_stream = true;
                     info(*this, Audio::evt_info, "stream ready");
                 }
@@ -4430,8 +4826,8 @@ void Audio::processWebFile() {
             m_f_ID3v1TagFound = false;
             readID3V1Tag();
         }
-        if (SamplesBuff.bufferFilled()) { // wait for Core 0 audioTask to drain before stopSong()
-            vTaskDelay(1);
+        if (SamplesBuff.bufferFilled()) { // something to play before stopSong()
+            playChunk();
             return;
         }
         stopSong();
@@ -4453,9 +4849,6 @@ void Audio::processWebStreamTS() {
         m_pwsst.byteCounter = 0;
         m_t0 = millis();
         if (!m_pwsst.ts_packet.valid()) m_pwsst.ts_packet.alloc_array(m_pwsst.ts_packetsize, "m_pwsst.ts_packet"); // first init
-        m_tspp.PES_DataLength = 0;
-        m_tspp.fillData = 0;
-        m_pwsst.ts_packetPtr = 0;
         if (!m_decoder) {                                                                                          // first init
             getChunkSize(0, true);
             m_pwsst.chunkSize = 0;
@@ -4469,7 +4862,7 @@ void Audio::processWebStreamTS() {
     m_pwsst.ts_packetLength = 0;
     uint8_t tsLoopCnt = 0;
 nextRound:
-    m_pwsst.f_nextRound = false;
+    m_pwsst.f_nextRound = false;                     // set again by a packet read in this round; left over from an earlier round it made this function spin while the server sent nothing
     uint32_t availableBytes = m_client->available(); // available bytes in stream
 
     if (availableBytes) {
@@ -4569,7 +4962,7 @@ nextRound:
         }
     }
     if (m_audioFileSize && m_pwsst.byteCounter == m_audioFileSize) {
-        if (InBuff.bufferFilled() < ((getBitRate() >= 192000) ? (size_t)327680 : std::max<size_t>(settings.BUFFER_TRESHOLD_HLS * 2, 131072))) {
+        if (InBuff.bufferFilled() < settings.BUFFER_TRESHOLD_HLS * 2) {
             m_f_continue = true;
             m_pwsst.byteCounter = 0;
             m_pwsst.ts_packetPtr = 0;
@@ -4580,7 +4973,7 @@ nextRound:
 
 chunkFinished:
     if (m_pwsst.f_chunkFinished) {
-        if (InBuff.bufferFilled() < ((getBitRate() >= 192000) ? (size_t)327680 : std::max<size_t>(settings.BUFFER_TRESHOLD_HLS * 2, 131072))) {
+        if (InBuff.bufferFilled() < settings.BUFFER_TRESHOLD_HLS * 2) {
             m_pwsst.f_chunkFinished = false;
             m_f_continue = true;
             m_pwsst.byteCounter = 0;
@@ -4602,7 +4995,7 @@ chunkFinished:
             info(*this, Audio::evt_info, "buffer filled in {} ms", filltime);
         }
     }
-    if (m_pwsst.f_nextRound && ++tsLoopCnt < 24) { goto nextRound; }
+    if (m_pwsst.f_nextRound && ++tsLoopCnt < 16) { goto nextRound; }
 exit:
     return;
 }
@@ -4651,8 +5044,7 @@ void Audio::processWebStreamHLS() {
 
         if (m_pwsHLS.firstBytes) {
             if (m_pwsHLS.ID3WritePtr < m_pwsHLS.ID3BuffSize) {
-                int32_t r = audioFileRead(&m_pwsHLS.ID3Buff[m_pwsHLS.ID3WritePtr], m_pwsHLS.ID3BuffSize - m_pwsHLS.ID3WritePtr);
-                if (r > 0) m_pwsHLS.ID3WritePtr += (uint16_t)r;
+                m_pwsHLS.ID3WritePtr += audioFileRead(&m_pwsHLS.ID3Buff[m_pwsHLS.ID3WritePtr], m_pwsHLS.ID3BuffSize - m_pwsHLS.ID3WritePtr);
                 return;
             }
             if (m_controlCounter < 100) {
@@ -4712,7 +5104,7 @@ void Audio::processWebStreamHLS() {
     }
 
     if (m_pwsHLS.f_chunkFinished) {
-        if (InBuff.bufferFilled() < ((getBitRate() >= 192000) ? (size_t)327680 : std::max<size_t>(settings.BUFFER_TRESHOLD_HLS * 2, 131072))) {
+        if (InBuff.bufferFilled() < settings.BUFFER_TRESHOLD_HLS * 2) {
             m_pwsHLS.f_chunkFinished = false;
             m_f_continue = true;
         }
@@ -4732,15 +5124,11 @@ void Audio::processWebStreamHLS() {
 // —————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————
 void Audio::playAudioData() {
 
-    if (m_f_lockInBuffer || !m_f_running || m_f_stopRequested || m_f_restartRequested) {
+    if (m_f_eof || m_f_lockInBuffer || !m_f_stream || m_f_stopRequested || m_f_restartRequested) {
         vTaskDelay(1 / portTICK_PERIOD_MS);
         return;
-    }
-    if (SamplesBuff.bufferFilled() && (m_f_stream || m_f_eof)) { playChunk(); } // drain tail on Core 0 even after EOF
-    if (m_f_eof || !m_f_stream) {
-        vTaskDelay(1 / portTICK_PERIOD_MS);
-        return;
-    }
+    } // guard, stream not ready or eof reached or InBuff is locked or not running or about to be stopped
+    if (SamplesBuff.bufferFilled()) { playChunk(); } // guard, play samples first
 
     if (m_validSamples) {
         cacheSamples();
@@ -4799,7 +5187,7 @@ void Audio::playAudioData() {
                 }
             }
             if (m_pad.lastFrames) {
-                if (m_f_chunked || m_audioDataSize == 0) {
+                if (m_f_chunked) {
                     m_pad.bytesToDecode = InBuff.readSpace();
                 } else {
                     m_pad.bytesToDecode = std::min(InBuff.readSpace(), (size_t)(m_audioDataStart + m_audioDataSize - m_audioDataReadPtr));
@@ -4807,7 +5195,9 @@ void Audio::playAudioData() {
                 m_pad.bytesDecoded = sendBytes(InBuff.getReadPtr(), m_pad.bytesToDecode);
             } else {
                 m_pad.bytesToDecode = InBuff.readSpace();
-                if (m_pad.bytesToDecode >= InBuff.getMaxBlockSize()) { m_pad.bytesDecoded = sendBytes(InBuff.getReadPtr(), m_pad.bytesToDecode); }
+                // Ogg: a whole page is enough; maxBlockSize is the largest possible page and would hold back 64 KB all the time
+                bool ready = m_pad.bytesToDecode >= InBuff.getMaxBlockSize() || (m_f_ogg && oggPageComplete(InBuff.getReadPtr(), m_pad.bytesToDecode));
+                if (ready) { m_pad.bytesDecoded = sendBytes(InBuff.getReadPtr(), m_pad.bytesToDecode); }
             }
         }
 
@@ -4828,21 +5218,40 @@ std::vector<ps_ptr<char>> Audio::readHeader() {
     std::vector<ps_ptr<char>> hdr_lines;
     m_httpRespHdrBuff.clear();
 
+    const uint32_t start = millis();
+    uint32_t       tail = 0;     // the last four bytes read, to find the end of the header also when the buffer is full
+    size_t         overflow = 0; // bytes read after the buffer was full
+
     while (true) { // read the header first and store it in m_httpRespHdrBuff
-        int c = audioFileRead(5000);
+        int c = audioFileRead();
         if (c < 0) {
-            AUDIO_LOG_ERROR("timeout");
+            if (!m_client->connected()) { // closed by the server (or reset) and nothing left to read: no use waiting
+                AUDIO_LOG_WARN("connection closed before the response header");
+                hdr_lines.clear();
+                return hdr_lines;
+            }
+            if (millis() - start > 5000) { // for the whole header, not for each byte
+                AUDIO_LOG_ERROR("timeout");
+                hdr_lines.clear();
+                return hdr_lines;
+            }
+            vTaskDelay(10 / portTICK_PERIOD_MS);
+            continue;
+        }
+        tail = (tail << 8) | (uint8_t)c;
+
+        if (pos < m_httpRespHdrBuff.size() - 1) {
+            m_httpRespHdrBuff[pos++] = c;
+        } else if (pos == m_httpRespHdrBuff.size() - 1) { // header longer than the buffer: read on to its end, so that the stream data starts in the right place
+            AUDIO_LOG_WARN("responseHeaderline overflow");
+            pos++;
+        } else if (++overflow > 4 * m_httpRespHdrBuff.size()) { // this is not a header, and reading on would never give the other tasks a turn
+            AUDIO_LOG_ERROR("no end of the response header");
+            m_client->stop();
             hdr_lines.clear();
             return hdr_lines;
         }
-
-        if (pos >= m_httpRespHdrBuff.size() - 1) {
-            AUDIO_LOG_WARN("responseHeaderline overflow");
-            m_httpRespHdrBuff[pos] = '\0';
-            break;
-        }
-        m_httpRespHdrBuff[pos++] = c;
-        if (m_httpRespHdrBuff.ends_with("\r\n\r\n") || m_httpRespHdrBuff.ends_with("\n\n")) break;
+        if (tail == 0x0D0A0D0A || (tail & 0xFFFF) == 0x0A0A) break;
     }
 
     pos = 0;
@@ -4882,9 +5291,8 @@ Audio::HeaderResult Audio::parseHeaderLine(ps_ptr<char> name, ps_ptr<char> value
 
     else if (name.equals_icase("content-encoding")) {
         info(*this, Audio::evt_info, "{}:{}", name, value);
-        if (value.contains("gzip")) {
-            AUDIO_LOG_ERROR("can't extract gzip");
-            return HeaderResult::Error;
+        if (value.contains("gzip")) { // sent although the request says identity; a playlist is inflated, audio is refused (lastToDo)
+            m_f_contentGzip = true;
         }
     }
 
@@ -4944,8 +5352,8 @@ Audio::HeaderResult Audio::parseHeaderLine(ps_ptr<char> name, ps_ptr<char> value
         return HeaderResult::Continue;
     }
 
-    else if (name.equals_icase("server:")) {
-        info(*this, Audio::evt_info, "{}; {}", name, value);
+    else if (name.equals_icase("server")) {
+        info(*this, Audio::evt_info, "{}: {}", name, value);
         return HeaderResult::Continue;
     }
 
@@ -4974,6 +5382,7 @@ bool Audio::parseHttpResponseHeader() { // this is the response to a GET / reque
 
     if (m_dataMode != HTTP_RESPONSE_HEADER) return false;
     m_metaint = 0; // no metaint yet
+    m_f_contentGzip = false; // set again by a Content-Encoding header
 
     m_phreh.reset();
     bool         ct_seen = false;
@@ -4983,7 +5392,13 @@ bool Audio::parseHttpResponseHeader() { // this is the response to a GET / reque
     ps_ptr<char> redirectUrl;
 
     auto header = readHeader();
-    if (header.empty()) goto exit;
+    if (header.empty()) {
+        if (m_playlistFormat == FORMAT_M3U8 && hlsFailover("no response")) { // the request goes again over the other connection
+            httpPrint(m_currentHost.get());
+            return true; // m_dataMode is HTTP_RESPONSE_HEADER again, the next loop reads the new response
+        }
+        goto exit;
+    }
 
     for (auto& rhl : header) { // read the header line for line
         // rhl.println();
@@ -5000,6 +5415,16 @@ bool Audio::parseHttpResponseHeader() { // this is the response to a GET / reque
             case HeaderResult::Continue: break;
             case HeaderResult::ContentTypeSeen: ct_seen = true; break;
             case HeaderResult::Redirect:
+                if (redirectUrl.starts_with("/") && m_currentHost.valid()) { // Location without a server name: same server, e.g. /live/stream.mp3
+                    auto         cur = dismantle_host(m_currentHost.get());
+                    ps_ptr<char> absUrl;
+                    if (redirectUrl.starts_with("//")) {
+                        absUrl.assignf("{}:{}", cur.ssl ? "https" : "http", redirectUrl);
+                    } else {
+                        absUrl.assignf("{}://{}{}", cur.ssl ? "https" : "http", cur.rqh_host, redirectUrl);
+                    }
+                    redirectUrl.clone_from(absUrl);
+                }
                 if (redirectUrl.starts_with("http")) {
                     m_client->stop();
                     httpPrint(redirectUrl.c_get());
@@ -5025,12 +5450,19 @@ exit: // termination condition
     return false;
 
 lastToDo:
+    m_f_failoverTried = false;
+    (m_f_lastRequestPl ? m_plFailovers : m_segFailovers) = 0; // a request on this connection succeeded
     m_streamType = ST_WEBSTREAM;
     if (m_audioFileSize > 0) m_streamType = ST_WEBFILE; // content length found
     if (m_phreh.f_icy_data) m_streamType = ST_WEBSTREAM;
     if (m_f_tts) m_streamType = ST_WEBSTREAM; // this is from AI or GoogleTTS(AI response)
 
     if (ct_seen && m_playlistFormat == FORMAT_M3U8 && !m_m3u8_host.valid()) { m_m3u8_host = m_currentHost; }
+
+    if (m_f_contentGzip && m_playlistFormat == FORMAT_NONE) { // only playlists are inflated
+        AUDIO_LOG_ERROR("can't extract gzip");
+        goto exit;
+    }
 
     if (m_codec != CODEC_NONE) {
         m_dataMode = AUDIO_DATA; // Expecting data now
@@ -5039,7 +5471,7 @@ lastToDo:
         // AUDIO_LOG_INFO("now parse playlist");
     } else {
         if (m_content_type == "text/html") { // SHOUTcast http://server1.chilltrax.com:9000/
-            if (!m_f_alternative_user_agent) {
+            if (!m_f_alternative_user_agent && m_policy.userAgentRetry.valid()) {
                 m_f_alternative_user_agent = true;
                 m_client->stop();
                 AUDIO_LOG_INFO("The http-request was unsuccessful; use a different User-Agent");
@@ -5141,7 +5573,7 @@ bool Audio::initializeDecoder() {
     if (type) {
         m_decoder = createDecoder(type);
         if (!m_decoder || !m_decoder->init(m_outbuffSize)) {
-            AUDIO_LOG_ERROR("The {Decoder could not be initialized", type);
+            AUDIO_LOG_ERROR("The {} decoder could not be initialized", type);
             stopSong();
             return false;
         }
@@ -5191,6 +5623,7 @@ bool Audio::parseContentType(ps_ptr<char> ct) {
         {"application/hls+xml", CT_M3U8},
         {"application/x-mpegurl", CT_M3U8},
         {"application/octet-stream", CT_TXT},
+        {"binary/octet-stream", CT_TXT},
         {"application/asx", CT_TXT},
         {"video/asf", CT_TXT},
         {"text/html", CT_TXT},
@@ -5216,7 +5649,7 @@ bool Audio::parseContentType(ps_ptr<char> ct) {
     // Special cases for video/mp2t and audio/mp2t
     if (ct_val == CT_AAC && (ct == "video/mp2t" || ct == "audio/mp2t") && m_m3u8Codec == CODEC_MP3) { ct_val = CT_MP3; }
     // Special case for audio/mpegurl
-    if (ct_val == CT_M3U && ct == "audio/mpegurl" && m_expectedPlsFmt == FORMAT_M3U8) { ct_val = CT_M3U8; }
+    if (ct_val == CT_M3U && (ct == "audio/mpegurl" || ct == "audio/x-mpegurl") && m_expectedPlsFmt == FORMAT_M3U8) { ct_val = CT_M3U8; }
     // Special case for application/json
     if (ct_val == CT_TXT && ct == "application/json" && m_expectedPlsFmt == FORMAT_M3U8) { ct_val = CT_M3U8; }
 
@@ -5543,13 +5976,13 @@ void Audio::setDecoderItems() {
 
     if (getBitsPerSample() != 8 && getBitsPerSample() != 16 && getBitsPerSample() != 24 && getBitsPerSample() != 32) {
         AUDIO_LOG_ERROR("Bits per sample must be 8, 16, 24 or 32 found {}", getBitsPerSample());
-        m_f_stopRequested = true;
+        m_f_stopRequested = true; // this is the decoding task: stopSong() here would close the connection under a loop() that is reading from it
         return;
     }
 
     if (getChannels() != 1 && getChannels() != 2) {
         AUDIO_LOG_ERROR("Num of channels must be 1 or 2, found {}", getChannels());
-        m_f_stopRequested = true;
+        m_f_stopRequested = true; // this is the decoding task: stopSong() here would close the connection under a loop() that is reading from it
         return;
     }
     showCodecParams();
@@ -5597,7 +6030,7 @@ uint32_t Audio::decodeError(int8_t res, uint8_t* data, int32_t bytesDecoded) {
     if (m_codec == CODEC_MP3) {
         if (res == MP3Decoder::MP3_NEED_RESTART) {
             info(*this, Audio::evt_info, "Network error");
-            m_f_restartRequested = true;
+            m_f_restartRequested = true; // this is the decoding task: loop() reconnects, it may be reading from the connection right now
             return 0;
         }
     }
@@ -5607,13 +6040,13 @@ uint32_t Audio::decodeError(int8_t res, uint8_t* data, int32_t bytesDecoded) {
         printf("\n");
         if (res == FlacDecoder::FLAC_STOP) {
             info(*this, Audio::evt_info, "FLAC stopped");
-            m_f_stopRequested = true;
+            m_f_stopRequested = true; // this is the decoding task: loop() stops the stream
             return 0;
         }
     }
 
-    if (res == -100) { // all oher decoder
-        m_f_stopRequested = true;
+    if (res == -100) {            // all oher decoder
+        m_f_stopRequested = true; // this is the decoding task: loop() stops the stream
         return 0;
     } // serious error, e.g. decoder could not be initialized
 
@@ -5671,9 +6104,11 @@ int Audio::sendBytes(uint8_t* data, size_t len) {
     m_sbyt.bytesLeft = 0;
     m_sbyt.nextSync = 0;
 
+    // m_codec is CODEC_NONE from the response header of a playlist until the playlist is parsed. During a reload of a playing HLS
+    // stream the segments already received are decoded on with the stream's codec (same rule as parsePlaylist_M3U8()).
     uint8_t codec = m_codec;
     if (codec == CODEC_NONE && m_playlistFormat == FORMAT_M3U8) {
-        if (!m_f_m3u8data || !m_f_playing) return 0;
+        if (!m_f_m3u8data || !m_f_playing) return 0; // first playlist load, or a sync search that needs the codec: wait
         codec = (m_m3u8Codec == CODEC_MP3) ? CODEC_MP3 : CODEC_AAC;
     }
 
@@ -5690,7 +6125,7 @@ int Audio::sendBytes(uint8_t* data, size_t len) {
 
     m_sbyt.bytesLeft = len;
 
-    if (!m_f_decode_ready) return 0;                                        // find sync first
+    if (!m_f_decode_ready) return 0; // find sync first
 
     //-----------------------------------------------------------------
     res = m_decoder->decode(data, &m_sbyt.bytesLeft, m_outBuff.get());
@@ -5779,7 +6214,7 @@ int Audio::sendBytes(uint8_t* data, size_t len) {
     if (m_sbyt.f_setDecodeParamsOnce && m_validSamples) {
         m_sbyt.f_setDecodeParamsOnce = false;
         setDecoderItems();
-        if (m_f_stopRequested) {
+        if (m_f_stopRequested) { // setDecoderItems() has refused the stream
             m_validSamples = 0;
             return 0;
         }
@@ -5787,6 +6222,7 @@ int Audio::sendBytes(uint8_t* data, size_t len) {
     samples_out = m_validSamples;
 
     if (m_validSamples) {
+        m_decodedSamples += m_validSamples;
         calculateAudioTime(bytesDecoded, samples_out);
         m_caSa.resampled = false; // newly decoded frame
         cacheSamples();
@@ -6010,7 +6446,7 @@ bool Audio::setAudioFilePosition(uint32_t pos) {
 
     if (pos < m_audioDataStart) {
         AUDIO_LOG_WARN("set audiodatastart at {}", m_audioDataStart);
-        pos = m_audioDataStart;
+        m_resumeFilePos = m_audioDataStart;
     }
     m_resumeFilePos = pos;
 
@@ -6123,7 +6559,7 @@ int32_t Audio::audioFileRead() {
 // —————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————
 int32_t Audio::audioFileRead(uint16_t timeout_ms) {
     int32_t  res = -1;
-    uint32_t timeout = millis() + timeout_ms;
+    uint32_t start = millis();
 
     while (true) {
         res = audioFileRead();
@@ -6131,7 +6567,7 @@ int32_t Audio::audioFileRead(uint16_t timeout_ms) {
         if (m_dataMode != AUDIO_LOCALFILE && !m_client->connected()) {
             return -1;
         }
-        if (timeout < millis()) {
+        if (millis() - start > timeout_ms) {
             AUDIO_LOG_ERROR("timeout");
             return -1;
         }
@@ -6169,14 +6605,14 @@ int32_t Audio::audioFileRead(uint8_t* buff, size_t len) {
 // —————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————
 int32_t Audio::audioFileRead(uint8_t* buff, size_t len, uint16_t timeout_ms) {
 
-    uint32_t timeout = millis() + timeout_ms;
+    uint32_t start = millis();
     int32_t  bytes_has_read = 0;
     uint8_t  cnt = 0;
     while (bytes_has_read < len) {
         int32_t res = audioFileRead(buff + bytes_has_read, len - bytes_has_read);
         if (res <= 0) { vTaskDelay(10 / portTICK_PERIOD_MS); }
         if (res > 0) { bytes_has_read += res; }
-        if (timeout < millis()) {
+        if (millis() - start > timeout_ms) {
             AUDIO_LOG_ERROR("timeout, len: {} != bytes_has_read: {}", len, bytes_has_read);
             return -1;
         }
@@ -6339,8 +6775,9 @@ void Audio::reconfigI2S() {
         m_i2s_std_cfg.clk_cfg.sample_rate_hz = m_i2s_items.sampleRate;
     }
     i2s_channel_reconfig_std_clock(m_i2s_tx_handle, &m_i2s_std_cfg.clk_cfg);
+    m_dmaSentAtEnable = m_dmaSentDesc.load(std::memory_order_relaxed);
     i2s_channel_enable(m_i2s_tx_handle);
-    m_dmaFreeDesc = settings.DMA_DESC_NUM;
+    m_dmaWritePending = false;
 }
 // —————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————
 void Audio::calculateVUlevel(int32_t* buff, size_t len) {
@@ -6585,7 +7022,7 @@ int32_t Audio::getI2sPort() {
 // —————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————
 void Audio::gain_ramp() {
     static uint32_t t = millis();
-    if (t + 50 > millis()) { return; }
+    if (millis() - t < 50) { return; }
     t = millis();
 
     settings.VOL_FADING_SPEED = std::clamp(settings.VOL_FADING_SPEED, (uint8_t)1, (uint8_t)100);
@@ -6879,7 +7316,7 @@ void Audio::Gain(int32_t* buff, size_t len) {
         buff[i + 1] = static_cast<int32_t>((static_cast<int64_t>(buff[i + 1]) * gR) >> 30);
     }
 }
-// ---------------------------------------------------------------------------------------------------------------------
+// —————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————
 void Audio::antiAutoMute(int32_t* buff, size_t len) {
     bool allZero = true;
     for (size_t i = 0; i + 1 < len; i += 2) {
@@ -6897,7 +7334,7 @@ void Audio::antiAutoMute(int32_t* buff, size_t len) {
         }
     }
 }
-// ---------------------------------------------------------------------------------------------------------------------
+// —————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————
 uint32_t Audio::inBufferFilled() {
     // current audio input buffer fillsize in bytes
     return InBuff.bufferFilled();
@@ -6914,63 +7351,19 @@ uint32_t Audio::getInBufferSize() {
 }
 // —————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————
 void Audio::stereo2mono(int32_t* buff, size_t len) {
-    struct SpkBq { float b0 = 1.0f, b1 = 0.0f, b2 = 0.0f, a1 = 0.0f, a2 = 0.0f, z1 = 0.0f, z2 = 0.0f; };
-    static uint32_t s_spkSr = 0;
-    static SpkBq    s_hpf, s_deharsh, s_hshelf;
 
-    const uint32_t sr = (m_i2s_items.sampleRate >= 22050 && m_i2s_items.sampleRate <= 96000) ? m_i2s_items.sampleRate : 44100;
-    if (s_spkSr != sr) {
-        s_spkSr = sr;
-        const float fs = static_cast<float>(sr);
-        // 1) 90 Hz Butterworth HPF: removes sub-bass speaker excursion distortion
-        {
-            const float w0 = 2.0f * (float)M_PI * (90.0f / fs), cw = cosf(w0), sw = sinf(w0), al = sw / 1.41421356f, a0 = 1.0f + al;
-            s_hpf = { ((1.0f + cw) * 0.5f) / a0, -(1.0f + cw) / a0, ((1.0f + cw) * 0.5f) / a0, (-2.0f * cw) / a0, (1.0f - al) / a0, 0.0f, 0.0f };
-        }
-        // 2) 3.1 kHz -3.0 dB broad notch (Q=0.90): tames micro-speaker / Class-D upper-mid harshness
-        {
-            const float A = powf(10.0f, -3.0f / 40.0f), w0 = 2.0f * (float)M_PI * (3100.0f / fs), cw = cosf(w0), sw = sinf(w0);
-            const float al = sw / (2.0f * 0.90f), a0 = 1.0f + al / A;
-            s_deharsh = { (1.0f + al * A) / a0, (-2.0f * cw) / a0, (1.0f - al * A) / a0, (-2.0f * cw) / a0, (1.0f - al / A) / a0, 0.0f, 0.0f };
-        }
-        // 3) 9.5 kHz -2.0 dB soft high-shelf: smooths digital sibilance for warm, soft listening
-        {
-            const float A = powf(10.0f, -2.0f / 40.0f), w0 = 2.0f * (float)M_PI * (9500.0f / fs), cw = cosf(w0), sw = sinf(w0);
-            const float tsa = 1.41421356f * sqrtf(A) * sw;
-            const float a0  = (A + 1.0f) - (A - 1.0f) * cw + tsa;
-            s_hshelf = {
-                (A * ((A + 1.0f) + (A - 1.0f) * cw + tsa)) / a0,
-                (-2.0f * A * ((A - 1.0f) + (A + 1.0f) * cw)) / a0,
-                (A * ((A + 1.0f) + (A - 1.0f) * cw - tsa)) / a0,
-                (2.0f * ((A - 1.0f) - (A + 1.0f) * cw)) / a0,
-                ((A + 1.0f) - (A - 1.0f) * cw - tsa) / a0,
-                0.0f, 0.0f
-            };
-        }
-    }
-    auto runBq = [](SpkBq& q, float x) -> float {
-        float y = q.b0 * x + q.z1;
-        q.z1    = q.b1 * x - q.a1 * y + q.z2;
-        q.z2    = q.b2 * x - q.a2 * y;
-        return y;
-    };
-    constexpr float kKnee = 1825361100.0f, kRem = 322122547.0f;
     for (size_t i = 0; i + 1 < len; i += 2) {
-        float x = static_cast<float>((static_cast<int64_t>(buff[i]) + static_cast<int64_t>(buff[i + 1])) >> 1);
-        x = runBq(s_hpf, x);
-        x = runBq(s_deharsh, x);
-        x = runBq(s_hshelf, x);
-        if (x > kKnee)       { float u = x - kKnee;  x =  kKnee + (kRem * u) / (kRem + u); }
-        else if (x < -kKnee) { float u = -x - kKnee; x = -(kKnee + (kRem * u) / (kRem + u)); }
-        int32_t m   = static_cast<int32_t>(x);
-        buff[i]     = m;
-        buff[i + 1] = m;
+        int64_t l = buff[i];
+        int64_t r = buff[i + 1];
+        int32_t m = (int32_t)((l + r) >> 1); // average, without overflow
+        buff[i] = m;                         // Left
+        buff[i + 1] = m;                     // Right
     }
 }
 // —————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————
 //            ***     D i g i t a l   b i q u a d r a t i c     f i l t e r     ***
 // —————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————
-void Audio::IIR_calculateCoefficients() { // Infinite Impulse Response (IIR) filters
+void Audio::IIR_calculateCoefficients() {
     AUDIO_LOG_DEBUG("gain gain_ls_db {}, gain gain_peq_db {}, gain gain_hs_db {}", m_audio_items.gain_ls_db, m_audio_items.gain_peq_db, m_audio_items.gain_hs_db);
     const float FcLS   = settings.FREQ_LS_HZ;
     const float FcPKEQ = settings.FREQ_PEAK_HZ;
@@ -7001,7 +7394,7 @@ void Audio::IIR_calculateCoefficients() { // Infinite Impulse Response (IIR) fil
     dsps_biquad_gen_peakingEQ_f32(m_audio_items.coeffs[PEAKINGEQ], normFreqPEQ, m_audio_items.gain_peq_db, QS);
     dsps_biquad_gen_highShelf_f32(m_audio_items.coeffs[HIFGSHELF], normFreqHS,  m_audio_items.gain_hs_db,  QS);
 }
-// ---------------------------------------------------------------------------------------------------------------------
+// —————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————
 void Audio::IIR_filter(int32_t* buff, size_t len) {
     if (fabsf(m_audio_items.gain_ls_db) < 0.05f &&
         fabsf(m_audio_items.gain_peq_db) < 0.05f &&
@@ -7033,7 +7426,9 @@ void Audio::IIR_filter(int32_t* buff, size_t len) {
         s32[RIGHTCHANNEL] = softLimit(s[RIGHTCHANNEL]);
     }
 }
-// ---------------------------------------------------------------------------------------------------------------------
+// —————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————-
+//    AAC - T R A N S P O R T S T R E A M
+// —————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————-
 bool Audio::ts_parsePacket(uint8_t* packet, uint8_t* packetStart, uint8_t* packetLength) {
 
     bool log = false;
@@ -7132,21 +7527,12 @@ bool Audio::ts_parsePacket(uint8_t* packet, uint8_t* packetStart, uint8_t* packe
         }
         // Packetized Elementary Stream (PES) - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
         if (log) AUDIO_LOG_INFO("PES_DataLength {}", m_tspp.PES_DataLength);
-        if (PUSI) {
-            m_tspp.PES_DataLength = 0;
-            m_tspp.fillData = 0;
-        }
         if (m_tspp.PES_DataLength > 0) {
             *packetStart = posOfPacketStart + m_tspp.fillData;
-            *packetLength = (TS_PACKET_SIZE > *packetStart) ? (TS_PACKET_SIZE - *packetStart) : 0;
+            *packetLength = TS_PACKET_SIZE - posOfPacketStart - m_tspp.fillData;
             if (log) AUDIO_LOG_INFO("packetlength {}", *packetLength);
             m_tspp.fillData = 0;
             m_tspp.PES_DataLength -= (*packetLength);
-            return true;
-        } else if (!PUSI && posOfPacketStart < TS_PACKET_SIZE) {
-            *packetStart = posOfPacketStart + m_tspp.fillData;
-            *packetLength = (TS_PACKET_SIZE > *packetStart) ? (TS_PACKET_SIZE - *packetStart) : 0;
-            m_tspp.fillData = 0;
             return true;
         } else {
             int firstByte = packet[posOfPacketStart] & 0xFF;
@@ -7417,7 +7803,7 @@ int32_t Audio::getChunkSize(uint16_t* readedBytes, bool first) {
 
     AUDIO_LOG_DEBUG("chunkSize {}", chunkSize);
     if (chunkSize == -1) {
-        if (m_gchs.timeStamp + 3000 < millis()) {
+        if (millis() - m_gchs.timeStamp > 3000) {
             AUDIO_LOG_WARN("timeout while get next chunkSize");
             m_gchs.timeStamp = millis();
         }
@@ -7567,9 +7953,23 @@ fail:
 }
 
 // —————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————-
-bool Audio::streamDetection(uint32_t bytesAvail) {
+bool Audio::oggPageComplete(const uint8_t* data, size_t len) {
+    // The Ogg decoders take the packets of a page straight from InBuff, so a page may be started only when all of it is there.
+    // Inside a page the rest is there already: the page was complete when it was started.
+    if (memcmp(data, "OggS", std::min(len, (size_t)4)) != 0) return true;
+    if (len < 27) return false;
+    size_t size = 27 + data[26]; // header and segment table
+    if (len < size) return false;
+    for (int i = 0; i < data[26]; i++) size += data[27 + i];
+    return len >= size;
+}
+// —————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————-
+bool Audio::streamDetection(uint32_t bytesAvail, bool serverClosed) {
 
-    if (InBuff.bufferFilled() < InBuff.getMaxBlockSize()) {
+    // a slow Ogg stream keeps only a few seconds in the buffer (see processWebStream()): low means the next page is missing
+    bool low = InBuff.bufferFilled() < InBuff.getMaxBlockSize();
+    if (low && m_f_ogg) low = !oggPageComplete(InBuff.getReadPtr(), InBuff.readSpace());
+    if (low) {
         if (m_sdet.cnt_slow == 0) { m_sdet.tmr_slow = millis(); }
         m_sdet.cnt_slow++;
     } else {
@@ -7578,7 +7978,7 @@ bool Audio::streamDetection(uint32_t bytesAvail) {
     }
 
     // Low buffer for 2 seconds?
-    if (m_sdet.cnt_slow && m_sdet.tmr_slow + 2000 < millis()) {
+    if (m_sdet.cnt_slow && millis() - m_sdet.tmr_slow > 2000) {
 
         m_sdet.tmr_slow = millis();
 
@@ -7596,7 +7996,8 @@ bool Audio::streamDetection(uint32_t bytesAvail) {
 
     // Só depois de vários períodos realmente sem áudio
     // consideramos o stream perdido.
-    if (m_sdet.cnt_lost >= 5) {
+    // or the server has closed the connection: no reason to wait, the buffer has been played by now
+    if (m_sdet.cnt_lost >= 5 || serverClosed) {
 
         info(*this, Audio::evt_info, "Stream lost -> reconnect");
 
@@ -7893,7 +8294,39 @@ bool Audio::get_info() {
 
         audio_info_callback(i);
     }
+    if (deliverMeter(evt_vu, m_meter_vu)) any = true;
+    if (deliverMeter(evt_spectrum, m_meter_spectrum)) any = true;
     return any;
+}
+// —————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————
+// Hands out the newest VU or spectrum reading, if there is one that was not handed out yet. The text is
+// made here, in the task that calls loop(), not in the playback task.
+bool Audio::deliverMeter(event_t e, meter_reading_t& m) {
+
+    msg_t i = {0};
+    {
+        std::lock_guard<std::mutex> lock(mutex_info);
+        if (!m.fresh || !audio_info_callback) return false;
+        m.fresh = false;
+        i.vec1 = m.vec1;
+        i.vec2 = m.vec2;
+    }
+    const std::vector<uint32_t>& v = i.vec1;
+    ps_ptr<char>                 txt;
+    if (e == evt_vu && v.size() >= 4)
+        txt.assignf("l: {:03}, r: {:03}, pl: {:03}, pr: {:03}", v[0], v[1], v[2], v[3]);
+    else if (e == evt_spectrum && v.size() >= 15)
+        txt.assignf("0...14: {:03}, {:03}, {:03}, {:03}, {:03}, {:03}, {:03}, {:03}, {:03}, {:03}, {:03}, {:03}, {:03}, {:03}, {:03}", v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9],
+                    v[10], v[11], v[12], v[13], v[14]);
+    else
+        txt.assign("???");
+    i.msg = txt.c_get();
+    i.e = e;
+    i.s = eventStr[e];
+    i.i2s_num = m_i2s_items.i2s_num;
+
+    audio_info_callback(i);
+    return true;
 }
 // —————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————
 void Audio::trim(char* str) {
@@ -8103,10 +8536,16 @@ void Audio::performAudioTask() {
     int32_t dummy[2] = {0};
     if (m_decoder) {
         xSemaphoreTake(mutex_audioTask, 0.3 * configTICK_RATE_HZ);
-        playAudioData();
+        // one call decodes one frame; with short frames (Opus 2.5 or 5 ms) the delay of the task loop would limit the speed,
+        // so decode on until a DMA buffer's worth of samples is ready, the output is full or no new samples come
+        const uint32_t first = m_decodedSamples;
+        for (uint8_t i = 0; i < 8; i++) {
+            const uint32_t before = m_decodedSamples;
+            playAudioData();
+            if (m_validSamples || m_decodedSamples == before || m_decodedSamples - first >= settings.DMA_FRAME_NUM) break;
+        }
         xSemaphoreGive(mutex_audioTask);
-        if (m_gain_ramp_timer + 1000 < millis()) m_gain_ramp_timer = millis(); // if millis() overflow
-        if (m_gain_ramp_timer + 50 <= millis()) {
+        if (millis() - m_gain_ramp_timer >= 50) {
             gain_ramp();
             m_gain_ramp_timer = millis();
         }

@@ -550,7 +550,7 @@ exit:
 }
 // ——————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————
 /* Init the library using a DecoderSpecificInfo */
-char NeaacDecoder::NeAACDecInit2(NeAACDecHandle hpDecoder, uint8_t* pBuffer, uint32_t SizeOfDecoderSpecificInfo, uint32_t* samplerate, uint8_t* channels) {
+int8_t NeaacDecoder::NeAACDecInit2(NeAACDecHandle hpDecoder, uint8_t* pBuffer, uint32_t SizeOfDecoderSpecificInfo, uint32_t* samplerate, uint8_t* channels) {
     NeAACDecStruct*        hDecoder = (NeAACDecStruct*)hpDecoder;
     int8_t                 rc;
     mp4AudioSpecificConfig mp4ASC;
@@ -4340,7 +4340,6 @@ uint8_t NeaacDecoder::reordered_spectral_data(NeAACDecStruct* hDecoder, ic_strea
     uint16_t numberOfSegments, numberOfSets, numberOfCodewords;
     // codeword_t codeword[512];
     // bits_t     segment[512];
-    heap_caps_malloc(sizeof(codeword_t) * 512, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     codeword_t* codeword = (codeword_t*)heap_caps_malloc(sizeof(codeword_t) * 512, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     bits_t*     segment = (bits_t*)heap_caps_malloc(sizeof(bits_t) * 512, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     uint16_t    sp_offset[8];
@@ -4499,7 +4498,7 @@ exit:
 #ifdef SBR_DEC
 void NeaacDecoder::DCT4_32(real_t* y, real_t* x) {
     // AUDIO_LOG_DEBUG("dct4_32");
-    int32_t* f = (int32_t*)faad_malloc(397 * sizeof(int32_t));
+    real_t* f = (real_t*)faad_malloc(398 * sizeof(real_t)); // f[0] .. f[397]
     f[0] = x[15] - x[16];
     f[1] = x[15] + x[16];
     f[2] = MUL_F(FRAC_CONST(0.7071067811865476), f[1]);
@@ -4907,7 +4906,7 @@ void NeaacDecoder::DCT4_32(real_t* y, real_t* x) {
 #ifdef SBR_DEC
 void NeaacDecoder::DST4_32(real_t* y, real_t* x) {
     // AUDIO_LOG_DEBUG("DST4_32");
-    int32_t* f = (int32_t*)faad_malloc(336 * sizeof(int32_t));
+    real_t* f = (real_t*)faad_malloc(336 * sizeof(real_t)); // f[0] .. f[335]
     f[0] = x[0] - x[1];
     f[1] = x[2] - x[1];
     f[2] = x[2] - x[3];
@@ -7210,7 +7209,7 @@ uint8_t NeaacDecoder::reconstruct_single_channel(NeAACDecStruct* hDecoder, ic_st
         int ele = hDecoder->fr_ch_ele;
         int ch = sce->channel;
         /* following case can happen when forceUpSampling == 1 */
-        if (hDecoder->sbr[ele] == NULL) { hDecoder->sbr[ele] = sbrDecodeInit(hDecoder->frameLength, hDecoder->element_id[ele], 2 * get_sample_rate(hDecoder->sf_index), hDecoder->downSampledSBR, 0); }
+        if (hDecoder->sbr[ele] == NULL) { hDecoder->sbr[ele] = sbrDecodeInit(hDecoder->frameLength, hDecoder->element_id[ele], 2 * get_sample_rate(hDecoder->sf_index), hDecoder->downSampledSBR, 0, ele); }
         if (!hDecoder->sbr[ele]) {
             retval = 19;
             goto exit;
@@ -7392,7 +7391,7 @@ uint8_t NeaacDecoder::reconstruct_channel_pair(NeAACDecStruct* hDecoder, ic_stre
         int ch0 = cpe->channel;
         int ch1 = cpe->paired_channel;
         /* following case can happen when forceUpSampling == 1 */
-        if (hDecoder->sbr[ele] == NULL) { hDecoder->sbr[ele] = sbrDecodeInit(hDecoder->frameLength, hDecoder->element_id[ele], 2 * get_sample_rate(hDecoder->sf_index), hDecoder->downSampledSBR, 0); }
+        if (hDecoder->sbr[ele] == NULL) { hDecoder->sbr[ele] = sbrDecodeInit(hDecoder->frameLength, hDecoder->element_id[ele], 2 * get_sample_rate(hDecoder->sf_index), hDecoder->downSampledSBR, 0, ele); }
         if (!hDecoder->sbr[ele]) {
             retval = 19;
             goto exit;
@@ -8234,7 +8233,7 @@ uint8_t NeaacDecoder::fill_element(NeAACDecStruct* hDecoder, bitfile* ld, drc_in
         if ((bs_extension_type == EXT_SBR_DATA) || (bs_extension_type == EXT_SBR_DATA_CRC)) {
             if (sbr_ele == INVALID_SBR_ELEMENT) return 24;
             if (!hDecoder->sbr[sbr_ele]) {
-                hDecoder->sbr[sbr_ele] = sbrDecodeInit(hDecoder->frameLength, hDecoder->element_id[sbr_ele], 2 * get_sample_rate(hDecoder->sf_index), hDecoder->downSampledSBR, 0);
+                hDecoder->sbr[sbr_ele] = sbrDecodeInit(hDecoder->frameLength, hDecoder->element_id[sbr_ele], 2 * get_sample_rate(hDecoder->sf_index), hDecoder->downSampledSBR, 0, sbr_ele);
             }
             if (!hDecoder->sbr[sbr_ele]) return 19;
             hDecoder->sbr_present_flag = 1;
@@ -8417,7 +8416,7 @@ void NeaacDecoder::DRM_aac_scalable_main_element(NeAACDecStruct* hDecoder, NeAAC
             hInfo->error = 14;
             return;
         }
-        if (!hDecoder->sbr[0]) { hDecoder->sbr[0] = sbrDecodeInit(hDecoder->frameLength, hDecoder->element_id[0], 2 * get_sample_rate(hDecoder->sf_index), 0 /* ds SBR */, 1); }
+        if (!hDecoder->sbr[0]) { hDecoder->sbr[0] = sbrDecodeInit(hDecoder->frameLength, hDecoder->element_id[0], 2 * get_sample_rate(hDecoder->sf_index), 0 /* ds SBR */, 1, 0); }
         if (!hDecoder->sbr[0]) {
             hInfo->error = 19;
             return;
@@ -11600,7 +11599,7 @@ void NeaacDecoder::gc_setcoef_eff_pqfsyn(int mm, int kk, real_t* p_proto, real_t
 #endif
 // ——————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————
 #ifdef SBR_DEC
-sbr_info* NeaacDecoder::sbrDecodeInit(uint16_t framelength, uint8_t id_aac, uint32_t sample_rate, uint8_t downSampledSBR, uint8_t IsDRM) {
+sbr_info* NeaacDecoder::sbrDecodeInit(uint16_t framelength, uint8_t id_aac, uint32_t sample_rate, uint8_t downSampledSBR, uint8_t IsDRM, uint8_t ele) {
     sbr_info* sbr = (sbr_info*)faad_malloc(sizeof(sbr_info));
     memset(sbr, 0, sizeof(sbr_info));
     /* save id of the parent element */
@@ -11651,14 +11650,14 @@ sbr_info* NeaacDecoder::sbrDecodeInit(uint16_t framelength, uint8_t id_aac, uint
         sbr->qmfs[0] = qmfs_init((downSampledSBR) ? 32 : 64);
         sbr->qmfs[1] = qmfs_init((downSampledSBR) ? 32 : 64);
         for (j = 0; j < 5; j++) {
-            m_G_temp_prev[id_aac][0][j].alloc_array(64, "m_G_temp_prev[0]");
-            sbr->G_temp_prev[0][j] = m_G_temp_prev[id_aac][0][j].get();
-            m_G_temp_prev[id_aac][1][j].alloc_array(64, "m_G_temp_prev[1]");
-            sbr->G_temp_prev[1][j] = m_G_temp_prev[id_aac][1][j].get();
-            m_Q_temp_prev[id_aac][0][j].alloc_array(64, "m_Q_temp_prev[0]");
-            sbr->Q_temp_prev[0][j] = m_Q_temp_prev[id_aac][0][j].get();
-            m_Q_temp_prev[id_aac][1][j].alloc_array(64, "m_Q_temp_prev[1]");
-            sbr->Q_temp_prev[1][j] = m_Q_temp_prev[id_aac][1][j].get();
+            m_G_temp_prev[ele][0][j].alloc_array(64, "m_G_temp_prev[0]");
+            sbr->G_temp_prev[0][j] = m_G_temp_prev[ele][0][j].get();
+            m_G_temp_prev[ele][1][j].alloc_array(64, "m_G_temp_prev[1]");
+            sbr->G_temp_prev[1][j] = m_G_temp_prev[ele][1][j].get();
+            m_Q_temp_prev[ele][0][j].alloc_array(64, "m_Q_temp_prev[0]");
+            sbr->Q_temp_prev[0][j] = m_Q_temp_prev[ele][0][j].get();
+            m_Q_temp_prev[ele][1][j].alloc_array(64, "m_Q_temp_prev[1]");
+            sbr->Q_temp_prev[1][j] = m_Q_temp_prev[ele][1][j].get();
         }
         memset(sbr->Xsbr[0], 0, (sbr->numTimeSlotsRate + sbr->tHFGen) * 64 * sizeof(qmf_t));
         memset(sbr->Xsbr[1], 0, (sbr->numTimeSlotsRate + sbr->tHFGen) * 64 * sizeof(qmf_t));
@@ -11669,10 +11668,10 @@ sbr_info* NeaacDecoder::sbrDecodeInit(uint16_t framelength, uint8_t id_aac, uint
         sbr->qmfs[0] = qmfs_init((downSampledSBR) ? 32 : 64);
         sbr->qmfs[1] = NULL;
         for (j = 0; j < 5; j++) {
-            m_G_temp_prev[id_aac][0][j].alloc_array(64, "m_G_temp_prev");
-            sbr->G_temp_prev[0][j] = m_G_temp_prev[id_aac][0][j].get();
-            m_Q_temp_prev[id_aac][0][j].alloc_array(64, "m_Q_temp_prev");
-            sbr->Q_temp_prev[0][j] = m_Q_temp_prev[id_aac][0][j].get();
+            m_G_temp_prev[ele][0][j].alloc_array(64, "m_G_temp_prev");
+            sbr->G_temp_prev[0][j] = m_G_temp_prev[ele][0][j].get();
+            m_Q_temp_prev[ele][0][j].alloc_array(64, "m_Q_temp_prev");
+            sbr->Q_temp_prev[0][j] = m_Q_temp_prev[ele][0][j].get();
         }
         memset(sbr->Xsbr[0], 0, (sbr->numTimeSlotsRate + sbr->tHFGen) * 64 * sizeof(qmf_t));
     }
@@ -12952,7 +12951,7 @@ void NeaacDecoder::calculate_gain(sbr_info* sbr, sbr_hfadj_info* adj, uint8_t ch
         uint8_t current_hi_res_band = 0;
         real_t  delta = (l == sbr->l_A[ch] || l == sbr->prevEnvIsShort[ch]) ? 0 : 1;
         S_mapped = get_S_mapped(sbr, ch, l, current_res_band2);
-        if (sbr->t_E[ch][l + 1] > sbr->t_Q[ch][current_t_noise_band + 1]) { current_t_noise_band++; }
+        if (current_t_noise_band + 1 < sbr->L_Q[ch] && sbr->t_E[ch][l + 1] > sbr->t_Q[ch][current_t_noise_band + 1]) { current_t_noise_band++; }
         for (k = 0; k < sbr->N_L[sbr->bs_limiter_bands]; k++) {
             real_t  Q_M = 0;
             real_t  G_max;
@@ -13126,7 +13125,7 @@ void NeaacDecoder::calculate_gain(sbr_info* sbr, sbr_hfadj_info* adj, uint8_t ch
         uint8_t current_hi_res_band = 0;
         real_t  delta = (l == sbr->l_A[ch] || l == sbr->prevEnvIsShort[ch]) ? 0 : 1;
         S_mapped = get_S_mapped(sbr, ch, l, current_res_band2);
-        if (sbr->t_E[ch][l + 1] > sbr->t_Q[ch][current_t_noise_band + 1]) { current_t_noise_band++; }
+        if (current_t_noise_band + 1 < sbr->L_Q[ch] && sbr->t_E[ch][l + 1] > sbr->t_Q[ch][current_t_noise_band + 1]) { current_t_noise_band++; }
         for (k = 0; k < sbr->N_L[sbr->bs_limiter_bands]; k++) {
             real_t  G_max;
             real_t  den = 0;
@@ -14164,6 +14163,12 @@ uint8_t NeaacDecoder::sbr_grid(bitfile* ld, sbr_info* sbr, uint8_t ch) {
     else
         sbr->L_E[ch] = std::min(bs_num_env, (uint8_t)4);
     if (sbr->L_E[ch] <= 0) return 1;
+    if (sbr->bs_frame_class[ch] != FIXFIX && sbr->bs_pointer[ch] > sbr->L_E[ch] + 1) { // points past the last envelope border
+        sbr->bs_frame_class[ch] = saved_frame_class;
+        sbr->L_E[ch] = saved_L_E;
+        sbr->L_Q[ch] = saved_L_Q;
+        return 1;
+    }
     if (sbr->L_E[ch] > 1)
         sbr->L_Q[ch] = 2;
     else
@@ -14506,7 +14511,7 @@ void NeaacDecoder::calculate_gain(sbr_info* sbr, sbr_hfadj_info* adj, uint8_t ch
         uint8_t current_hi_res_band = 0;
         real_t  delta = (l == sbr->l_A[ch] || l == sbr->prevEnvIsShort[ch]) ? 0 : 1;
         S_mapped = get_S_mapped(sbr, ch, l, current_res_band2);
-        if (sbr->t_E[ch][l + 1] > sbr->t_Q[ch][current_t_noise_band + 1]) { current_t_noise_band++; }
+        if (current_t_noise_band + 1 < sbr->L_Q[ch] && sbr->t_E[ch][l + 1] > sbr->t_Q[ch][current_t_noise_band + 1]) { current_t_noise_band++; }
         for (k = 0; k < sbr->N_L[sbr->bs_limiter_bands]; k++) {
             real_t  Q_M = 0;
             real_t  G_max;

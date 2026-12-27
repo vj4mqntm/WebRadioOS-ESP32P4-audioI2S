@@ -3,7 +3,7 @@
 #include "driver/sdmmc_host.h"
 #include "driver/sdmmc_types.h"
 #include "esp_vfs_fat.h"
-#include "psram_unique_ptr.hpp"
+#include "psram_unique_ptr.h"
 #include "sdmmc_cmd.h"
 #include <cstdint>
 #include <cstdio>
@@ -137,6 +137,7 @@ class Audio_SDMMC {
         m_slot_config.cmd = (gpio_num_t)m_cmd_pin;
         m_slot_config.d0 = (gpio_num_t)m_d0_pin;
         esp_rom_gpio_pad_select_gpio(m_slot_config.d0);
+        gpio_set_direction(m_slot_config.d0, GPIO_MODE_INPUT);
         gpio_set_pull_mode(m_slot_config.d0, GPIO_PULLUP_ONLY);
         if (m_d1_pin < 0 || m_d2_pin < 0 || m_d3_pin < 0) return;
         m_slot_config.d1 = (gpio_num_t)m_d1_pin;

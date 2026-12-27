@@ -169,6 +169,12 @@ uint32_t FlacDecoder::readUint(uint8_t nBits, int32_t* bytesLeft) {
     return result;
 }
 
+int64_t FlacDecoder::readSigned33(int32_t* bytesLeft) { // the side channel of 32-bit audio has 33 bits
+    uint64_t raw = (uint64_t)readUint(1, bytesLeft) << 32;
+    raw |= readUint(32, bytesLeft);
+    return (int64_t)(raw << 31) >> 31;
+}
+
 void FlacDecoder::alignToByte() {
     m_flacBitBufferLen -= m_flacBitBufferLen % 8;
 }
@@ -815,7 +821,7 @@ int32_t FlacDecoder::decodeContinuedBuffer(int32_t* outbuf) {
 
     if (m_continued.remaining < 0) { m_continued.remaining = 0; }
 
-    AUDIO_LOG_INFO("filled {}, consumed {}", m_continued.remaining, consumed);
+    AUDIO_LOG_DEBUG("filled {}, consumed {}", m_continued.remaining, consumed);
 
     return ret;
 }
@@ -849,7 +855,7 @@ int32_t FlacDecoder::appendContinuedOggSegment(uint8_t* inbuf, int32_t* bytesLef
     *bytesLeft -= segmentLength;
     m_continued.remaining += segmentLength;
 
-    AUDIO_LOG_INFO("buffer filled 2 {}", m_continued.remaining);
+    AUDIO_LOG_DEBUG("buffer filled 2 {}", m_continued.remaining);
     m_continued.readOffset = 0;
     return FLAC_CONTINUE;
 }
@@ -859,7 +865,7 @@ int32_t FlacDecoder::startContinuedOggSegment(uint8_t* inbuf, int32_t* bytesLeft
     m_continued.remaining = segmentLength;
     *bytesLeft -= segmentLength;
     m_continued.waitingForContinuation = true;
-    AUDIO_LOG_INFO("buffer filled 1 {}", m_continued.remaining);
+    AUDIO_LOG_DEBUG("buffer filled 1 {}", m_continued.remaining);
     return FLAC_CONTINUE;
 }
 // —————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————
@@ -1005,7 +1011,6 @@ int8_t FlacDecoder::decodeNative(uint8_t* inbuf, int32_t* bytesLeft, int32_t* ou
             for (int32_t i = 0; i < blockSize; i++) {
                 int32_t val = *src++;
                 if (FLACMetadataBlock->bitsPerSample == 8) {
-                    val += 128;
                     outbuf[i * 2] = (val << 24);
                     outbuf[i * 2 + 1] = (val << 24);
                 } else if (FLACMetadataBlock->bitsPerSample == 16) {
@@ -1030,8 +1035,6 @@ int8_t FlacDecoder::decodeNative(uint8_t* inbuf, int32_t* bytesLeft, int32_t* ou
                 int32_t l = *left++;
                 int32_t r = *right++;
                 if (FLACMetadataBlock->bitsPerSample == 8) {
-                    l += 128;
-                    r += 128;
                     outbuf[i * 2] = (l << 24);
                     outbuf[i * 2 + 1] = (r << 24);
                 } else if (FLACMetadataBlock->bitsPerSample == 16) {
@@ -1196,7 +1199,7 @@ int8_t FlacDecoder::decodeFrame(uint8_t* inbuf, int32_t* bytesLeft) {
 
     const uint8_t neededChannels = (FLACMetadataBlock->numChannels == 2) ? 2 : 1;
     for (int32_t i = 0; i < neededChannels; i++) {
-        if (m_samplesBuffer[i].size() == m_numOfOutSamples) continue;
+        if (m_samplesBuffer[i].size() == m_numOfOutSamples * sizeof(int64_t)) continue; // size() is in bytes
         if (!m_samplesBuffer[i].calloc_array(m_numOfOutSamples, "m_samplesBuffer") || !m_samplesBuffer[i].valid()) {
             AUDIO_LOG_ERROR("not enough memory to allocate flacdecoder buffer {}, samples: {}", i, m_numOfOutSamples);
             m_samplesBuffer[i].reset();
@@ -1289,8 +1292,8 @@ int8_t FlacDecoder::decodeSubframes(int32_t* bytesLeft) {
 
             case 10: // mid + side → left/right
                 for (int32_t i = 0; i < n; i++) {
-                    int32_t s = ch1[i];
-                    int32_t r = ch0[i] - (s >> 1);
+                    int64_t s = ch1[i];
+                    int64_t r = ch0[i] - (s >> 1);
                     ch1[i] = r;
                     ch0[i] = r + s;
                 }
@@ -1326,10 +1329,10 @@ int8_t FlacDecoder::decodeSubframe(uint8_t sampleDepth, uint8_t ch, int32_t* byt
     sampleDepth -= shift;
 
     if (type == 0) {                                       // Constant coding
-        int32_t s = readSignedInt(sampleDepth, bytesLeft); // SUBFRAME_CONSTANT
+        int64_t s = readSignedSample(sampleDepth, bytesLeft); // SUBFRAME_CONSTANT
         for (int32_t i = 0; i < m_numOfOutSamples; i++) { m_samplesBuffer[ch][i] = s; }
     } else if (type == 1) {                                                                                             // Verbatim coding
-        for (int32_t i = 0; i < m_numOfOutSamples; i++) m_samplesBuffer[ch][i] = readSignedInt(sampleDepth, bytesLeft); // SUBFRAME_VERBATIM
+        for (int32_t i = 0; i < m_numOfOutSamples; i++) m_samplesBuffer[ch][i] = readSignedSample(sampleDepth, bytesLeft); // SUBFRAME_VERBATIM
     } else if (8 <= type && type <= 12) {
         ret = decodeFixedPredictionSubframe(type - 8, sampleDepth, ch, bytesLeft); // SUBFRAME_FIXED
         if (ret) return ret;
@@ -1349,7 +1352,7 @@ int8_t FlacDecoder::decodeSubframe(uint8_t sampleDepth, uint8_t ch, int32_t* byt
 int8_t FlacDecoder::decodeFixedPredictionSubframe(uint8_t predOrder, uint8_t sampleDepth, uint8_t ch, int32_t* bytesLeft) { // SUBFRAME_FIXED
 
     uint8_t ret = 0;
-    for (uint8_t i = 0; i < predOrder; i++) m_samplesBuffer[ch][i] = readSignedInt(sampleDepth, bytesLeft); // Unencoded warm-up samples (n = frame's bits-per-sample * predictor order).
+    for (uint8_t i = 0; i < predOrder; i++) m_samplesBuffer[ch][i] = readSignedSample(sampleDepth, bytesLeft); // Unencoded warm-up samples (n = frame's bits-per-sample * predictor order).
     ret = decodeResiduals(predOrder, ch, bytesLeft);
     if (ret) return ret;
     coefs.clear();
@@ -1383,7 +1386,7 @@ int8_t FlacDecoder::decodeFixedPredictionSubframe(uint8_t predOrder, uint8_t sam
 int8_t FlacDecoder::decodeLinearPredictiveCodingSubframe(int32_t lpcOrder, int32_t sampleDepth, uint8_t ch, int32_t* bytesLeft) {
     int8_t ret = 0;
     for (int32_t i = 0; i < lpcOrder; i++) {
-        m_samplesBuffer[ch][i] = readSignedInt(sampleDepth, bytesLeft); // Unencoded warm-up samples (n = frame's bits-per-sample * lpc order).
+        m_samplesBuffer[ch][i] = readSignedSample(sampleDepth, bytesLeft); // Unencoded warm-up samples (n = frame's bits-per-sample * lpc order).
     }
     int32_t precision = readUint(4, bytesLeft) + 1; // (Quantized linear predictor coefficients' precision in bits)-1 (1111 = invalid).
     int32_t shift = readSignedInt(5, bytesLeft);    // Quantized linear predictor coefficient shift needed in bits (NOTE: this number is signed two's-complement).
@@ -1405,7 +1408,7 @@ int8_t FlacDecoder::decodeResiduals(uint8_t warmup, uint8_t ch, int32_t* bytesLe
     }
 
     const uint8_t paramBits = (method == 0 ? 4 : 5);
-    const int32_t escapeParam = (method == 0 ? 0xF : 0x1E);
+    const int32_t escapeParam = (method == 0 ? 0xF : 0x1F);
     const int32_t partitionOrder = readUint(4, bytesLeft);
     const int32_t numPartitions = 1 << partitionOrder;
 
@@ -1537,11 +1540,18 @@ void FlacDecoder::restoreLinearPrediction(uint8_t ch, uint8_t shift, uint8_t sam
             for (int32_t j = 0; j < order; j++) { sum += (uint32_t)((int32_t)p[-j]) * (uint32_t)c[j]; }
             buf[i] += (int32_t)sum >> shift;
         }
-    } else {
+    } else if (sampleDepth <= 32) {
         for (int32_t i = order; i < m_numOfOutSamples; i++) {
             const int64_t* p = buf + i - 1;
             int64_t        sum = 0;
             for (int32_t j = 0; j < order; j++) { sum += (int64_t)(int32_t)p[-j] * (int64_t)c[j]; } // The samples fit into an int32 -> 32×32×64 multiplication (mull+mulsh)
+            buf[i] += (sum >> shift);
+        }
+    } else { // 33-bit side channel of 32-bit audio: the samples don't fit into an int32
+        for (int32_t i = order; i < m_numOfOutSamples; i++) {
+            const int64_t* p = buf + i - 1;
+            int64_t        sum = 0;
+            for (int32_t j = 0; j < order; j++) { sum += p[-j] * (int64_t)c[j]; }
             buf[i] += (sum >> shift);
         }
     }

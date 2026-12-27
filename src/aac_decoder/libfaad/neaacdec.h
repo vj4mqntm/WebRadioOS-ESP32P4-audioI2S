@@ -24,7 +24,7 @@
 
 #pragma once
 
-#include "../../psram_unique_ptr.hpp"
+#include "../../common/psram_unique_ptr.h"
 #include "aac_defines.h"
 #include "aac_settings.h"
 #include "aac_structs.h"
@@ -42,7 +42,7 @@ class NeaacDecoder {
     NeAACDecConfigurationPtr NeAACDecGetCurrentConfiguration(NeAACDecHandle hpDecoder);
     void                     NeAACDecClose(NeAACDecHandle hpDecoder);
     uint8_t                  NeAACDecSetConfiguration(NeAACDecHandle hpDecoder, NeAACDecConfigurationPtr config);
-    char                     NeAACDecInit2(NeAACDecHandle hpDecoder, uint8_t* pBuffer, uint32_t SizeOfDecoderSpecificInfo, uint32_t* samplerate, uint8_t* channels);
+    int8_t                   NeAACDecInit2(NeAACDecHandle hpDecoder, uint8_t* pBuffer, uint32_t SizeOfDecoderSpecificInfo, uint32_t* samplerate, uint8_t* channels);
     long                     NeAACDecInit(NeAACDecHandle hpDecoder, uint8_t* buffer, uint32_t buffer_size, uint32_t* samplerate, uint8_t* channels);
     void*                    NeAACDecDecode2(NeAACDecHandle hpDecoder, NeAACDecFrameInfo* hInfo, uint8_t* buffer, uint32_t buffer_size, void** sample_buffer, uint32_t sample_buffer_size);
     error_info_t             NeAACDecGetErrorMessage(const uint8_t errcode);
@@ -150,7 +150,7 @@ class NeaacDecoder {
     drc_info* drc_init(real_t cut, real_t boost);
     void      drc_end(drc_info* drc);
     void      drc_decode(drc_info* drc, real_t* spec);
-    sbr_info* sbrDecodeInit(uint16_t framelength, uint8_t id_aac, uint32_t sample_rate, uint8_t downSampledSBR, uint8_t IsDRM);
+    sbr_info* sbrDecodeInit(uint16_t framelength, uint8_t id_aac, uint32_t sample_rate, uint8_t downSampledSBR, uint8_t IsDRM, uint8_t ele);
     void      sbrDecodeEnd(sbr_info* sbr, uint8_t i);
     void      sbrReset(sbr_info* sbr, uint8_t i);
     uint8_t   sbrDecodeCoupleFrame(sbr_info* sbr, real_t* left_chan, real_t* right_chan, const uint8_t just_seeked, const uint8_t downSampledSBR);

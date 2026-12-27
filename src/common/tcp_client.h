@@ -5,6 +5,7 @@
 #include <esp_tls.h>
 #include <lwip/netdb.h>
 #include <lwip/sockets.h>
+#include <mbedtls/net_sockets.h>
 #include <mbedtls/ssl.h>
 #include <stdio.h>
 
@@ -17,9 +18,9 @@ constexpr int        SOCKET_INVALID = -1;       ///< parameter for "no descripto
 constexpr size_t     PORT_STR_LEN = 8;          ///< buffer for the port as text during name resolution
 constexpr uint32_t   MS_PER_SECOND = 1000;      ///< milliseconds per second
 constexpr uint32_t   US_PER_MS = 1000;          ///< microseconds per millisecond
-constexpr uint32_t   CONNECT_TIMEOUT_MS = 3000; ///< window for establishing a connection, as specified by Arduino
 constexpr size_t     RECV_CHUNK_MAX = 1436;     ///< upper limit per recv call; a TCP segment size similar to that of Arduino
 constexpr TickType_t SEND_RETRY_DELAY = 1;      ///< wait time in ticks between two transmission attempts when the buffer is full
+constexpr size_t     TLS_RECORD_HEADER_LEN = 5; ///< length of a TLS record header
 
 #define ANSI_ESC_RESET   "\033[0m"
 #define ANSI_ESC_BLACK   "\033[30m"
@@ -39,7 +40,7 @@ constexpr TickType_t SEND_RETRY_DELAY = 1;      ///< wait time in ticks between 
 class Network_Client {
   public:
     virtual ~Network_Client() = default;
-    virtual bool connect(const char* host, uint16_t port, uint32_t timeoutMs = 0) = 0;
+    virtual bool connect(const char* host, uint16_t port, uint32_t timeoutMs) = 0;
     virtual void stop() = 0;
     virtual bool connected() = 0;
     virtual int  available() = 0;
@@ -68,7 +69,10 @@ class TCP_Client : public Network_Client {
     TCP_Client& operator=(TCP_Client&&) = delete;
 
     // —————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————
-    bool connect(const char* host, uint16_t port, uint32_t timeoutMs = 0) override;
+    bool connect(const char* host, uint16_t port, uint32_t timeoutMs) override;
+    // ———————————————————————————————————————————————————————————————————————————————————————————————
+    /// hands the open socket to the caller, who closes it from then on; SOCKET_INVALID when there is none
+    int release();
     // —————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————
     void stop() override;
     // —————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————
@@ -95,10 +99,24 @@ class TCP_Client : public Network_Client {
 // —————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————
 
 class TCP_ClientSecure : public Network_Client {
+  public:
+    /// How the server certificate is checked: VERIFY against the built-in bundle (a server that fails is refused),
+    /// NONE not at all, LOG against the bundle, but a server that fails is still connected to, with a warning in the log
+    enum class CertCheck : uint8_t { VERIFY, NONE, LOG };
+
   private:
+    CertCheck m_certCheck = CertCheck::VERIFY;
     uint32_t m_timeoutMs = 250;    ///< Zeitgrenze für Lesen und Schreiben in Millisekunden
     esp_tls* m_tls = nullptr;      ///< esp-tls-Handle, nullptr wenn keine Verbindung offen ist
     bool     m_fatalError = false; ///< true nach einem harten TLS-Fehler, connected() meldet dann false
+    bool     m_peerClosed = false; ///< true, wenn die Gegenseite die Verbindung geschlossen hat, connected() meldet dann false
+    mbedtls_net_context m_net = {SOCKET_INVALID}; ///< socket of the TLS connection, for the receive callback
+
+    char     m_proxyHost[64] = ""; ///< HTTP proxy to connect through, empty for a direct connection
+    uint16_t m_proxyPort = 3128;
+
+    static int recvWholeHeader(void* ctx, unsigned char* buf, size_t len);
+    int        openTunnel(const char* host, uint16_t port, uint32_t timeoutMs);
 
   public:
     TCP_ClientSecure() = default;
@@ -110,7 +128,7 @@ class TCP_ClientSecure : public Network_Client {
     TCP_ClientSecure& operator=(TCP_ClientSecure&&) = delete;
 
     // —————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————
-    bool connect(const char* host, uint16_t port, uint32_t timeoutMs = 0) override;
+    bool connect(const char* host, uint16_t port, uint32_t timeoutMs) override;
     // —————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————
     void stop() override;
     // —————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————
@@ -125,5 +143,15 @@ class TCP_ClientSecure : public Network_Client {
     void setTimeout(uint32_t ms) override;
     // —————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————
     bool connected() override;
+    // —————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————
+    void setCertCheck(CertCheck mode) { m_certCheck = mode; }
+    // ———————————————————————————————————————————————————————————————————————————————————————————————
+    /// An HTTP proxy for the connections that follow: a CONNECT request opens a tunnel through it, and the TLS handshake and the
+    /// certificate check are with the server itself. nullptr or an empty host: connect directly.
+    void setProxy(const char* host, uint16_t port);
+
+  private:
+    bool connectOnce(const char* host, uint16_t port, uint32_t timeoutMs, bool verify, bool* certRefused);
+    inline uint32_t IRAM_ATTR millis() { return (uint32_t)(esp_timer_get_time() / 1000ULL); }
 };
 // —————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————
